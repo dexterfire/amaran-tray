@@ -135,6 +135,10 @@ impl State {
     }
 
     fn on_settings_event(&mut self, event: nwg::Event, handle: &nwg::ControlHandle) {
+        if event == nwg::Event::OnKeyEsc {
+            self.hide_settings();
+            return;
+        }
         let Some(settings) = self.settings.as_ref() else {
             return;
         };
