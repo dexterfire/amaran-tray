@@ -326,10 +326,17 @@ impl State {
             .clone()
             .unwrap_or_else(|| "Amaran".to_string());
         let percent = if self.known { self.current / 10 } else { 0 };
-        let tip = if let Some(error) = self.hotkey_error.as_ref().or(self.last_error.as_ref()) {
-            format!("{name} — {percent}% · {}", truncate(error, 48))
-        } else {
+        let mut errors = Vec::new();
+        if let Some(error) = self.hotkey_error.as_ref() {
+            errors.push(error.clone());
+        }
+        if let Some(error) = self.last_error.as_ref() {
+            errors.push(error.clone());
+        }
+        let tip = if errors.is_empty() {
             format!("{name} — {percent}%")
+        } else {
+            format!("{name} — {percent}% · {}", truncate(&errors.join("; "), 48))
         };
         self.tray.set_tip(&tip);
     }
@@ -372,6 +379,7 @@ impl State {
                 settings.status.set_text("");
             }
         }
+        self.update_tray();
     }
 
     fn save_settings(&mut self) {
@@ -455,6 +463,16 @@ impl State {
         }
 
         self.register_hotkeys();
+        if self.hotkey_error.is_some() {
+            self.unregister_hotkeys();
+            self.settings_hotkeys_suspended = true;
+            self.known = false;
+            self.set_in_flight = false;
+            self.pending = None;
+            self.set_hotkey_status("Сохранено, но ");
+            self.update_tray();
+            return;
+        }
         self.settings_hotkeys_suspended = false;
         self.known = false;
         self.set_in_flight = false;
@@ -463,10 +481,15 @@ impl State {
             self.client.send(Job::RefreshIntensity { node_id });
         }
         self.update_tray();
-        if self.hotkey_error.is_some() {
-            return;
-        }
         self.hide_settings();
+    }
+
+    fn set_hotkey_status(&mut self, prefix: &str) {
+        if let Some(error) = self.hotkey_error.clone() {
+            if let Some(settings) = self.settings.as_ref() {
+                settings.status.set_text(&format!("{prefix}{error}"));
+            }
+        }
     }
 
     fn unregister_hotkeys(&mut self) {

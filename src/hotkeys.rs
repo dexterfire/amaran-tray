@@ -41,16 +41,16 @@ pub fn parse(text: &str) -> Result<Hotkey, String> {
             "pgdn" | "pagedown" => key = Some(0x22),
             other => {
                 if let Some(num) = other.strip_prefix('f') {
-                    let index: u32 = num.parse().map_err(|_| format!("unknown key: {other}"))?;
+                    let index: u32 = num.parse().map_err(|_| format!("неизвестная клавиша: {other}"))?;
                     if !(1..=12).contains(&index) {
-                        return Err(format!("unknown key: {other}"));
+                        return Err(format!("неизвестная клавиша: {other}"));
                     }
                     key = Some(0x6F + index);
                 } else if let Some(hex) = other.strip_prefix("0x") {
                     let vk = u32::from_str_radix(hex, 16)
-                        .map_err(|_| format!("unknown key: {other}"))?;
+                        .map_err(|_| format!("неизвестная клавиша: {other}"))?;
                     if vk == 0 || vk > 0xFF {
-                        return Err(format!("unknown key: {other}"));
+                        return Err(format!("неизвестная клавиша: {other}"));
                     }
                     key = Some(vk);
                 } else if other.chars().count() == 1 {
@@ -63,9 +63,9 @@ pub fn parse(text: &str) -> Result<Hotkey, String> {
         }
     }
 
-    let vk = key.ok_or_else(|| "no key in hotkey".to_string())?;
+    let vk = key.ok_or_else(|| "не задана клавиша".to_string())?;
     if modifiers == 0 && !(0x70..=0x7B).contains(&vk) {
-        return Err("add a modifier (Ctrl/Alt/Shift/Win) or use F1-F12".to_string());
+        return Err("добавьте модификатор (Ctrl/Alt/Shift/Win) или F1-F12".to_string());
     }
     Ok(Hotkey { modifiers, vk })
 }
