@@ -363,6 +363,11 @@ impl State {
         if let Some(settings) = self.settings.as_ref() {
             settings.populate(&fixtures, &config);
             settings.reset_form(&config);
+            if let Some(error) = self.hotkey_error.clone() {
+                settings.status.set_text(&error);
+            } else {
+                settings.status.set_text("");
+            }
             settings.window.set_visible(true);
             settings.window.set_focus();
         }
@@ -469,6 +474,9 @@ impl State {
             self.known = false;
             self.set_in_flight = false;
             self.pending = None;
+            if let Some(node_id) = self.config.node_id.clone() {
+                self.client.send(Job::RefreshIntensity { node_id });
+            }
             self.set_hotkey_status("Сохранено, но ");
             self.update_tray();
             return;
@@ -502,7 +510,9 @@ impl State {
 
     fn register_hotkeys(&mut self) -> Vec<String> {
         let Some(hwnd) = self.message_window.handle.hwnd() else {
-            return vec!["нет окна сообщений".to_string()];
+            let message = "нет окна сообщений".to_string();
+            self.hotkey_error = Some(message.clone());
+            return vec![message];
         };
         self.unregister_hotkeys();
         let bindings = [

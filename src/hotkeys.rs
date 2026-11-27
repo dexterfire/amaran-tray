@@ -57,7 +57,7 @@ pub fn parse(text: &str) -> Result<Hotkey, String> {
                     let ch = other.chars().next().unwrap().to_ascii_uppercase();
                     key = Some(ch as u32);
                 } else {
-                    return Err(format!("unknown key: {other}"));
+                    return Err(format!("неизвестная клавиша: {other}"));
                 }
             }
         }
