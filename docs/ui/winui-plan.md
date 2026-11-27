@@ -23,8 +23,8 @@
 
 | Источник | Факт |
 |---|---|
-| `probe/popup_live.png` | 260×76 px ровно = размер окна из `src/app.rs:834`; значит снимок сделан при 100 % масштабе, без DPI-масштабирования |
-| `probe/settings3.png` | 440×300 px = `src/app.rs:518` |
+| `../images/popup.png` | 260×76 px ровно = размер окна из `src/app.rs:834`; значит снимок сделан при 100 % масштабе, без DPI-масштабирования |
+| `../images/settings.png` | 440×300 px = `src/app.rs:518` |
 | `Get-Process amaran-tray` (release, PID 51288) | WS 7.98 МБ, private 2.36 МБ (инстанс, в котором уже открывали поповер и настройки) |
 | `docs/qa.md` §Память | после 6 с WS 12.16 МБ → после `EmptyWorkingSet` 0.93–1.21 МБ, private ~2.0 МБ |
 | `target/release/amaran-tray.exe` | 439 296 байт |
