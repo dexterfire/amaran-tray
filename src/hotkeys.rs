@@ -46,6 +46,13 @@ pub fn parse(text: &str) -> Result<Hotkey, String> {
                         return Err(format!("unknown key: {other}"));
                     }
                     key = Some(0x6F + index);
+                } else if let Some(hex) = other.strip_prefix("0x") {
+                    let vk = u32::from_str_radix(hex, 16)
+                        .map_err(|_| format!("unknown key: {other}"))?;
+                    if vk == 0 || vk > 0xFF {
+                        return Err(format!("unknown key: {other}"));
+                    }
+                    key = Some(vk);
                 } else if other.chars().count() == 1 {
                     let ch = other.chars().next().unwrap().to_ascii_uppercase();
                     key = Some(ch as u32);
@@ -153,5 +160,11 @@ mod tests {
     fn requires_modifier_or_function_key() {
         assert!(parse("A").is_err());
         assert!(parse("F5").is_ok());
+    }
+
+    #[test]
+    fn parses_hex_virtual_key() {
+        assert_eq!(parse("Ctrl+0xBB").expect("hex").vk, 0xBB);
+        assert!(parse("Ctrl+0xFFFF").is_err());
     }
 }

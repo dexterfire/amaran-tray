@@ -1,5 +1,7 @@
 # Amaran Tray — инструкции проекта
 
+Репозиторий: https://github.com/dexterfire/amaran-tray (public, MIT).
+
 ## Что это
 
 Крошечная Windows-утилита: трей, поповер с яркостью, глобальные хоткеи ±10 % для лампы Aputure Amaran через локальный WebSocket Amaran Desktop. Стек: Rust + `native-windows-gui` + `tungstenite`, без Node/Electron. Лицензия MIT.
@@ -35,6 +37,7 @@
 - `code-reviewer` не редактирует код; его отчёт — вход для оркестратора.
 - `docs-devlog` не трогает `src/**` и `LICENSE`.
 - Конфликт «WinUI 3 vs < 10 МБ» всегда выносить пользователю, не усреднять.
+- Статус UI-решения: ожидает выбора пользователя (WinUI 3 vs Direct2D Fluent); до выбора `src/app.rs` не переписывать.
 
 ## Команды
 

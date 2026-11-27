@@ -1,6 +1,6 @@
 # QA-отчёт
 
-Дата: 2026-11-28. Машина: Windows, Amaran Desktop 1.3.00.75 запущен.
+Дата: 2026-11-28. Машина: Windows, Amaran Desktop 1.3.00.75 запущен. Лампа: `amaran Verge #1`, `node_id 400Y5-5277C1`.
 
 ## Канал
 
@@ -16,23 +16,45 @@
 - Восстановление: `set_intensity 30`, `set_sleep true`; итог `30 / true`.
 - Ползунок: `TBM_SETPOSNOTIFY` 4 → `get_intensity 40`; возврат на 3 → `30`; `sleep=true`.
 
+## Трей и запуск
+
+- Левый клик по иконке трея открывает поповер; повторный клик по иконке закрывает его (`toggle_popup`, `src/app.rs:98`, `src/app.rs:150`). Замер: поповер виден после первого клика, скрыт после второго, процесс жив. Защита от двойного открытия: повторный показ в течение 250 мс после скрытия игнорируется (`src/app.rs:155-160`).
+- Второй экземпляр завершается сразу: мьютекс `Local\AmaranTray`, при `ERROR_ALREADY_EXISTS` процесс выходит до создания окон и иконки (`src/app.rs:773-777`). Замер: `secondInstanceAlive=false`, второй трей не появился, сообщения пользователю нет.
+- Хоткей с нуля: `0 → 100 → 0` единиц интенсивности (0 % → 10 % → 0 %), `sleep=true` сохранился; после сохранения настроек яркость перечитывается через `get_intensity` (`src/app.rs:442-444`).
+
 ## Настройки
 
 - Окно открывается, список ламп: `amaran Verge #1` (`Найдено ламп: 1`).
 - «Сохранить» пишет `config.json` и скрывает окно; «Отмена» скрывает без записи.
 - Подписи, хоткеи, WS URL и чекбокс автозапуска отображаются.
+- Окно создаётся на старте (`src/app.rs:1050-1054`) и только показывается по команде меню; при старте без сохранённой лампы открывается автоматически (`src/app.rs:1080-1084`).
 
 ## Память (release)
 
 - После 6 с: Working Set `12.16 МБ`, private `2.02 МБ`.
-- После idle-трима (`EmptyWorkingSet`): Working Set `0.93–1.21 МБ`, private `~2 МБ`, 4–6 потоков.
+- После idle-трима (`EmptyWorkingSet` через 3 с после старта, `src/app.rs:1087-1090`): Working Set `0.91–1.21 МБ`, private `~2.07 МБ`, 4–6 потоков.
+- С открытым поповером: Working Set `7.53 МБ`, private `2.39 МБ` (живой замер). Причина прироста не профилировалась; бюджет `< 10 МБ` соблюдён.
 
 ## Тесты
 
-`cargo test` — 10/10 passed: envelope, reply payload, config defaults/round-trip, hotkey parse/format/reject, mock-WS `set_intensity` (42 % → 420) и `get_fixture_list`.
+`cargo test` — 16 passed, 0 failed: `protocol` 3, `client` 3, `config` 4, `hotkeys` 6.
+
+- `protocol`: envelope `version: 1` (тип/action/node_id/args/request), вложенный payload `{"data":{"data":420}}`, плоский `{"data":420}`.
+- `client`: mock-WS `set_intensity` 42 % → 420, `get_fixture_list` (2 лампы), `get_intensity` без request-эха.
+- `config`: дефолты при пустом JSON, round-trip `node_id`/`device_name`/`autostart`, save/load файла (`step` 25 + `node_id`), clamp шага (`0 → 1`, `200 → 100`).
+- `hotkeys`: `Ctrl+Alt+Up`, `Shift+F5` и `Win+B`, формат модификаторов, отказ на неизвестной клавише, требование модификатора или F-клавиши, hex-VK (`Ctrl+0xBB`, отказ на `0xFFFF`).
+
+`cargo build --release` — Finished, без предупреждений; `amaran-tray.exe` = 434 176 байт (~0.41 МБ).
+
+## Лицензии
+
+- `THIRD_PARTY_LICENSES.md` — 49 crates, все permissive (MIT / Apache-2.0 / BSD-2-Clause / Unlicense); GPL/AGPL не линкуется.
+- `r-efi` (triple-license) не линкуется на Windows; `memchr` используется по MIT.
+- Текст Apache-2.0 — `LICENSES/Apache-2.0.txt`.
 
 ## Не проверено
 
-- Меню трея кликами мыши (проверено косвенно: окна/хоткеи/настройки работают).
-- Автозапуск через реестр реальным перезапуском Windows.
-- Работа при закрытом Amaran Desktop (ожидаемо: ошибка в тултипе, команды не уходят).
+- Автозапуск через реестр реальным перезапуском Windows → `UNVERIFIED`.
+- Работа при закрытом Amaran Desktop (ожидаемо: ошибка в тултипе, команды не уходят) → `UNVERIFIED`.
+- Другие модели ламп и другие прошивки Amaran Desktop → `UNVERIFIED`.
+- Причина роста памяти до 7.53 МБ с открытым поповером (не профилировалось).

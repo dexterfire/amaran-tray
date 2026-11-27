@@ -24,6 +24,28 @@
 
 `set_intensity` с `args.intensity = 420` применил 42 %; `get_intensity` вернул `420`. `sleep=true` сохранялся при изменении яркости.
 
+### Сырые кадры (live, 2026-11-28)
+
+`get_intensity` → `node_id=400Y5-5277C1`:
+
+```json
+{"code":0,"message":"ok","version":1,"client_id":"amaran-tray-probe","request":{"version":1,"client_id":"amaran-tray-probe","type":"get_intensity","node_id":"400Y5-5277C1"},"data":{"client_id":"amaran-tray-probe","type":"get_intensity","data":30,"node_id":"400Y5-5277C1"}}
+```
+
+`get_fixture_list` (фрагмент `data`):
+
+```json
+{"code":0,"message":"ok","version":1,"client_id":"amaran-tray-probe","request":{"version":1,"client_id":"amaran-tray-probe","type":"get_device_list"},"data":{"client_id":"amaran-tray-probe","type":"get_device_list","data":[{"id":"400Y5-5277C1","name":"amaran Verge #1","node_id":"400Y5-5277C1","rgb_support":false},{"id":"e592f9de941d11f19fd5d843aea84021","name":"All","node_id":"e592f9de941d11f19fd5d843aea84021","rgb_support":false}]}}
+```
+
+`set_intensity` (idempotent, `intensity: 30`):
+
+```json
+{"code":0,"message":"ok","version":1,"client_id":"amaran-tray-probe","request":{"version":1,"client_id":"amaran-tray-probe","type":"set_intensity","node_id":"400Y5-5277C1"},"data":{"client_id":"amaran-tray-probe","type":"set_intensity","data":30,"node_id":"400Y5-5277C1"}}
+```
+
+Вывод: ответ вложен как `data.data`; `request.type` эхоится; `code`/`message` присутствуют. Клиент также терпим к плоскому `data` и отсутствию `request` (тесты `protocol::tests::reply_payload_accepts_flat_data`, `client::tests::flat_reply_without_request_echo_is_accepted`).
+
 ## Решение
 
 Реализовать транспорт по CLI-формату v1 на `ws://127.0.0.1:12345`, без токена:

@@ -60,10 +60,16 @@ impl Default for Config {
 
 impl Config {
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut config: Config = fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        config.sanitize();
+        config
+    }
+
+    pub fn sanitize(&mut self) {
+        self.step = self.step.clamp(1, 100);
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -112,5 +118,32 @@ mod tests {
         assert_eq!(restored.node_id.as_deref(), Some("400Y5-5277C1"));
         assert_eq!(restored.device_name.as_deref(), Some("amaran Verge #1"));
         assert!(restored.autostart);
+    }
+
+    #[test]
+    fn save_and_load_file_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "amaran-tray-config-test-{}.json",
+            std::process::id()
+        ));
+        let mut config = Config::default();
+        config.step = 25;
+        config.node_id = Some("node-test".to_string());
+        config.save(&path).expect("save");
+        let restored = Config::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(restored.step, 25);
+        assert_eq!(restored.node_id.as_deref(), Some("node-test"));
+    }
+
+    #[test]
+    fn step_is_clamped() {
+        let mut config = Config::default();
+        config.step = 0;
+        config.sanitize();
+        assert_eq!(config.step, 1);
+        config.step = 200;
+        config.sanitize();
+        assert_eq!(config.step, 100);
     }
 }
