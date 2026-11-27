@@ -91,6 +91,8 @@ struct State {
     handlers: Vec<nwg::EventHandler>,
     raw: Vec<nwg::RawEventHandler>,
     last_error: Option<String>,
+    hotkey_error: Option<String>,
+    settings_hotkeys_suspended: bool,
 }
 
 impl State {
@@ -113,7 +115,11 @@ impl State {
             if handle == &self.menu_settings.handle {
                 self.open_settings();
             } else if handle == &self.menu_exit.handle {
-                nwg::stop_thread_dispatch();
+                if let Some(hwnd) = self.message_window.handle.hwnd() {
+                    unsafe {
+                        PostMessageW(hwnd, WM_APP + 2, 0, 0);
+                    }
+                }
             }
             return;
         }
@@ -162,7 +168,9 @@ impl State {
     }
 
     fn show_popup(&mut self) {
-        let percent = if self.known {
+        let percent = if let Some(pending) = self.pending {
+            pending as usize
+        } else if self.known {
             (self.current as f32 / 10.0).round() as usize
         } else {
             0
@@ -171,7 +179,6 @@ impl State {
         self.popup.track.set_pos(percent);
         self.syncing = false;
         self.popup.value_label.set_text(&format!("{percent}%"));
-        self.pending = None;
 
         let (cursor_x, cursor_y) = nwg::GlobalCursor::position();
         let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
@@ -315,7 +322,7 @@ impl State {
             .clone()
             .unwrap_or_else(|| "Amaran".to_string());
         let percent = if self.known { self.current / 10 } else { 0 };
-        let tip = if let Some(error) = self.last_error.as_ref() {
+        let tip = if let Some(error) = self.hotkey_error.as_ref().or(self.last_error.as_ref()) {
             format!("{name} — {percent}% · {}", truncate(error, 48))
         } else {
             format!("{name} — {percent}%")
@@ -339,6 +346,8 @@ impl State {
             self.client.send(Job::RefreshFixtures);
         }
 
+        self.settings_hotkeys_suspended = true;
+        self.unregister_hotkeys();
         let (fixtures, config) = (self.fixtures.clone(), self.config.clone());
         if let Some(settings) = self.settings.as_ref() {
             settings.populate(&fixtures, &config);
@@ -349,9 +358,15 @@ impl State {
     }
 
     fn hide_settings(&mut self) {
+        if self.settings_hotkeys_suspended {
+            self.settings_hotkeys_suspended = false;
+            let _ = self.register_hotkeys();
+        }
         if let Some(settings) = self.settings.as_ref() {
             settings.window.set_visible(false);
-            settings.status.set_text("");
+            if self.hotkey_error.is_none() {
+                settings.status.set_text("");
+            }
         }
     }
 
@@ -436,6 +451,7 @@ impl State {
         }
 
         self.register_hotkeys();
+        self.settings_hotkeys_suspended = false;
         self.known = false;
         self.set_in_flight = false;
         self.pending = None;
@@ -443,16 +459,25 @@ impl State {
             self.client.send(Job::RefreshIntensity { node_id });
         }
         self.update_tray();
+        if self.hotkey_error.is_some() {
+            return;
+        }
         self.hide_settings();
     }
 
-    fn register_hotkeys(&mut self) {
-        let Some(hwnd) = self.message_window.handle.hwnd() else {
-            return;
-        };
-        for id in self.hotkey_ids.drain(..) {
-            hotkeys::unregister(hwnd, id);
+    fn unregister_hotkeys(&mut self) {
+        if let Some(hwnd) = self.message_window.handle.hwnd() {
+            for id in self.hotkey_ids.drain(..) {
+                hotkeys::unregister(hwnd, id);
+            }
         }
+    }
+
+    fn register_hotkeys(&mut self) -> Vec<String> {
+        let Some(hwnd) = self.message_window.handle.hwnd() else {
+            return vec!["нет окна сообщений".to_string()];
+        };
+        self.unregister_hotkeys();
         let bindings = [
             (1, self.config.hotkeys.increase.clone()),
             (2, self.config.hotkeys.decrease.clone()),
@@ -472,13 +497,16 @@ impl State {
                 }
             }
         }
-        if !errors.is_empty() {
+        if errors.is_empty() {
+            self.hotkey_error = None;
+        } else {
             let message = errors.join("; ");
-            self.last_error = Some(message.clone());
+            self.hotkey_error = Some(message.clone());
             if let Some(settings) = self.settings.as_ref() {
                 settings.status.set_text(&message);
             }
         }
+        errors
     }
 
     fn capture_hotkey(&mut self, target_plus: bool, vk: u32) {
@@ -708,8 +736,6 @@ impl Settings {
             .map(|device| device.display_name())
             .collect();
         self.combo.set_collection(names);
-        self.status
-            .set_text(&format!("Найдено ламп: {}", fixtures.len()));
         if let Some(node_id) = config.node_id.as_ref() {
             if let Some(index) = fixtures.iter().position(|device| &device.node_id == node_id) {
                 self.combo.set_selection(Some(index));
@@ -917,6 +943,8 @@ pub fn run() {
             handlers: Vec::new(),
             raw: Vec::new(),
             last_error: None,
+            hotkey_error: None,
+            settings_hotkeys_suspended: false,
         });
     });
 
@@ -1048,6 +1076,20 @@ pub fn run() {
     });
 
     with_state(|state| {
+        if let Ok(raw) =
+            nwg::bind_raw_event_handler(&state.message_window.handle, 0x10007, |_, msg, _, _| {
+                if msg == WM_APP + 2 {
+                    nwg::stop_thread_dispatch();
+                    return Some(0);
+                }
+                None
+            })
+        {
+            state.raw.push(raw);
+        }
+    });
+
+    with_state(|state| {
         if let Ok(settings) = state.build_settings() {
             state.settings = Some(settings);
         }
@@ -1073,7 +1115,7 @@ pub fn run() {
             let _ = state.config.save(&state.config_path);
         }
 
-        state.register_hotkeys();
+        let _ = state.register_hotkeys();
         state.update_tray();
         state.client.send(Job::RefreshFixtures);
 
