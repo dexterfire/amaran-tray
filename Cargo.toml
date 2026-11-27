@@ -1,0 +1,29 @@
+[package]
+name = "amaran-tray"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Tiny Windows tray brightness control for Aputure Amaran lights via Amaran Desktop"
+
+[dependencies]
+native-windows-gui = { version = "1.0.13", default-features = false, features = [
+  "tray-notification",
+  "message-window",
+  "trackbar",
+  "combobox",
+  "menu",
+  "notice",
+  "cursor",
+  "high-dpi",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = "0.28"
+winapi = { version = "0.3", features = ["winuser", "winreg", "winnt", "processthreadsapi", "psapi", "synchapi", "errhandlingapi", "winerror"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
