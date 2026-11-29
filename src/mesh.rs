@@ -319,7 +319,12 @@ pub mod vendor {
     ///
     /// `0xD0` = `0b1101_0000`: marker `0b11` plus selector `0x10`, so the
     /// selector is whatever the bundle's base opcode leaves in its low bits.
-    pub const VENDOR_SELECTOR: u16 = (BASE_ACCESS_OPCODE as u16) & 0x3F;
+    /// Selector the fixture actually answers on, found by sweeping all 64.
+    ///
+    /// Only `0x02` produced a vendor status (`c4 11 02 00`); every other value
+    /// left the lamp silent. The bundle's `0xD0` base was a wrong reading of
+    /// the Telink header, kept below for reference only.
+    pub const VENDOR_SELECTOR: u16 = 0x02;
 
     /// Full access payload for the vendor model: 3-octet opcode, then the
     /// command body (Mesh Model 3.7.3.1, Table 3.43):
@@ -521,15 +526,34 @@ pub fn config_appkey_add(net_index: u16, app_index: u16, app_key: &Key) -> Vec<u
     out
 }
 
-/// Config Model App Bind, in the shape the fixture accepts. The opcode inside
-/// the Configuration block varies between implementations, so the caller tries
-/// the documented candidate before committing and verifies by controlling the
-/// lamp with the new application key.
+/// Config Model App Bind (Mesh Profile 4.3.2.43, opcode 0x803D).
+///
+/// 0x801D is Model App **Unbind**. The binary sent Unbind and then expected a
+/// Bind Status, so the application key never reached the vendor model and any
+/// vendor message was dropped before it could be decrypted.
 pub fn config_model_app_bind(element: u16, app_index: u16, model_id: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(8);
-    out.extend_from_slice(&[0x80, 0x1D]);
+    out.extend_from_slice(&[0x80, 0x3D]);
     out.extend_from_slice(&element.to_le_bytes());
     out.extend_from_slice(&(app_index & 0x0FFF).to_le_bytes());
+    out.extend_from_slice(&model_id.to_le_bytes());
+    out
+}
+
+/// Config Vendor Model App Bind for a 32-bit model identifier
+/// (Mesh Profile 4.3.2.46, opcode 0x8044): element, app index, Company ID,
+/// Model ID — both little-endian.
+pub fn config_vendor_model_app_bind(
+    element: u16,
+    app_index: u16,
+    company_id: u16,
+    model_id: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    out.extend_from_slice(&[0x80, 0x44]);
+    out.extend_from_slice(&element.to_le_bytes());
+    out.extend_from_slice(&(app_index & 0x0FFF).to_le_bytes());
+    out.extend_from_slice(&company_id.to_le_bytes());
     out.extend_from_slice(&model_id.to_le_bytes());
     out
 }
@@ -771,7 +795,7 @@ mod tests {
     fn config_model_app_bind_targets_element_model_and_key() {
         let payload = config_model_app_bind(0x0002, 0x0001, 0x0000);
         assert_eq!(payload.len(), 8);
-        assert_eq!(&payload[..2], &[0x80, 0x1D]);
+        assert_eq!(&payload[..2], &[0x80, 0x3D]);
         assert_eq!(&payload[2..4], &[0x02, 0x00]);
         assert_eq!(&payload[4..6], &[0x01, 0x00]);
         assert_eq!(&payload[6..8], &[0x00, 0x00]);

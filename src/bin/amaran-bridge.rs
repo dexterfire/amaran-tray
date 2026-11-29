@@ -886,7 +886,7 @@ fn ble_worker(
                     // Best effort: a rejection here must not fail the request,
                     // because the standard write above is already applied.
                     if result.is_ok() && vendor_channel {
-                        let selector = mesh::vendor::VENDOR_SELECTOR;
+                        let selector = vendor_selector();
                         let frames = [
                             mesh::vendor::access_payload(
                                 selector,
@@ -974,6 +974,24 @@ fn ble_worker(
                 }
             }
         }
+    }
+}
+
+/// Vendor opcode selector: the bundle's base opcode by default, overridable so
+/// a sweep can try every value without a rebuild.
+fn vendor_selector() -> u16 {
+    let Ok(value) = std::env::var("AMARAN_BRIDGE_VENDOR_SEL") else {
+        return mesh::vendor::VENDOR_SELECTOR;
+    };
+    let trimmed = value.trim();
+    let parsed = if let Some(hex) = trimmed.strip_prefix("0x") {
+        u16::from_str_radix(hex, 16)
+    } else {
+        trimmed.parse()
+    };
+    match parsed {
+        Ok(selector) => selector & 0x3F,
+        Err(_) => mesh::vendor::VENDOR_SELECTOR,
     }
 }
 
