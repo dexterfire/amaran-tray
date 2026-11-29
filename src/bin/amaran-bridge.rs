@@ -657,7 +657,7 @@ fn handle_notification(
     if transport.segmented {
         return;
     }
-    let Some(access) = mesh::decrypt_access(
+    let access = match mesh::decrypt_access(
         &creds.app_key,
         &transport.payload,
         pdu.seq,
@@ -665,8 +665,34 @@ fn handle_notification(
         pdu.dst,
         IV_INDEX,
         false,
-    ) else {
-        return;
+    ) {
+        Some(access) => access,
+        None => {
+            // Config-model statuses (Vendor Model App Bind Status 0x8045 and
+            // friends) travel under the device key. Without this fallback every
+            // answer to a Config request was dropped before it could be read,
+            // so the bind result was never observable.
+            let Some(config) = mesh::decrypt_access(
+                &creds.device_key,
+                &transport.payload,
+                pdu.seq,
+                pdu.src,
+                pdu.dst,
+                IV_INDEX,
+                true,
+            ) else {
+                return;
+            };
+            if verbose {
+                eprintln!(
+                    "[ble] config status {:04X} seq {}: {}",
+                    pdu.src,
+                    pdu.seq,
+                    config.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                );
+            }
+            return;
+        }
     };
     if verbose {
         eprintln!(
@@ -821,7 +847,16 @@ fn ble_worker(
         // Addresses). Without it our frames reach the lamp but its replies never
         // come back, which is exactly `get_intensity` returning null. Measured
         // against the desktop bundle, ADR 0006.
-        let bind_vendor = std::env::var("AMARAN_BRIDGE_BIND_VENDOR")
+        if let Err(error) = lamp.apply_proxy_filter(&creds, &mut sequence, verbose) {
+            eprintln!("[ble] proxy filter: {error}");
+            if verbose {
+                eprintln!("[ble] continuing without an explicit filter");
+            }
+        }
+
+        // Binding has to come after the filter: the bind status is a network PDU
+        // addressed to our source, so it is dropped until the whitelist names us.
+                let bind_vendor = std::env::var("AMARAN_BRIDGE_BIND_VENDOR")
             .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false);
         if bind_vendor {
@@ -840,13 +875,6 @@ fn ble_worker(
                 Err(error) => eprintln!("[ble] vendor model app bind: {error}"),
             }
             thread::sleep(Duration::from_millis(300));
-        }
-
-        if let Err(error) = lamp.apply_proxy_filter(&creds, &mut sequence, verbose) {
-            eprintln!("[ble] proxy filter: {error}");
-            if verbose {
-                eprintln!("[ble] continuing without an explicit filter");
-            }
         }
 
         ready.store(true, Ordering::Relaxed);
