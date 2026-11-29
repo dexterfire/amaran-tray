@@ -887,16 +887,11 @@ fn ble_worker(
                     // because the standard write above is already applied.
                     if result.is_ok() && vendor_channel {
                         let selector = vendor_selector();
-                        let frames = [
-                            mesh::vendor::access_payload(
-                                selector,
-                                &mesh::vendor::sleep_packet(level == 0),
-                            ),
-                            mesh::vendor::access_payload(
-                                selector,
-                                &mesh::vendor::brightness_packet(level),
-                            ),
-                        ];
+                        let bodies = vendor_bodies(level);
+                        let frames: Vec<Vec<u8>> = bodies
+                            .into_iter()
+                            .map(|body| mesh::vendor::access_payload(selector, &body))
+                            .collect();
                         for frame in frames {
                             if verbose {
                                 eprintln!(
@@ -979,6 +974,33 @@ fn ble_worker(
 
 /// Vendor opcode selector: the bundle's base opcode by default, overridable so
 /// a sweep can try every value without a rebuild.
+/// Bodies to send on the vendor channel.
+///
+/// The fixture accepts the vendor opcode (selector 0x02) but has never acted on
+/// the Telink-shaped body, so the layout is still a hypothesis. `AMARAN_BRIDGE_VENDOR_BODY`
+/// selects a candidate shape so each can be tried against the lamp without a
+/// rebuild: `telink` (default), `id-level` (command id first) or `raw` (plain
+/// little-endian level).
+fn vendor_bodies(level: u16) -> Vec<Vec<u8>> {
+    let shape = std::env::var("AMARAN_BRIDGE_VENDOR_BODY").unwrap_or_default();
+    let value = level.min(1000);
+    match shape.trim() {
+        "id-level" => vec![
+            vec![mesh::vendor::SLEEP, u8::from(level > 0)],
+            {
+                let mut body = vec![mesh::vendor::BRIGHTNESS];
+                body.extend_from_slice(&value.to_le_bytes());
+                body
+            },
+        ],
+        "raw" => vec![value.to_le_bytes().to_vec()],
+        _ => vec![
+            mesh::vendor::sleep_packet(level == 0),
+            mesh::vendor::brightness_packet(level),
+        ],
+    }
+}
+
 fn vendor_selector() -> u16 {
     let Ok(value) = std::env::var("AMARAN_BRIDGE_VENDOR_SEL") else {
         return mesh::vendor::VENDOR_SELECTOR;
