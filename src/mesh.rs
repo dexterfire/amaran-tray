@@ -290,6 +290,66 @@ pub mod proxy_filter {
     }
 }
 
+/// Vendor (Telink) access layer, recovered from the desktop bundle.
+///
+/// Amaran Desktop does not drive the output through Generic Level/OnOff: it
+/// sends raw Telink payloads in a vendor model (`ControlService.set_brightness`
+/// -> `encode_brightness_packet` -> `send_raw_telink_payload`). The fixture
+/// acknowledges Generic gets/sets but keeps its output off, because the
+/// operator (`LightModeCCT`: type/gm/cct/intensity/sleep) lives in this layer.
+///
+/// Recovered constants (Nuitka string table, `mesh_sdk.services.telink`):
+/// BRIGHTNESS = 6, SLEEP = 7, DIMMING_CURVE = 8. The payload shape is
+/// `[reserve, op]` for sleep and `[intensity, reserve, BRIGHTNESS]` for
+/// brightness, where `reserve` is a SINGLE octet and the trailing constant is a
+/// second octet of the same field — see `ADR 0007`.
+pub mod vendor {
+    /// Command ids recovered from the bundle.
+    pub const BRIGHTNESS: u8 = 6;
+    pub const SLEEP: u8 = 7;
+    pub const DIMMING_CURVE: u8 = 8;
+
+    /// Telink access opcode base; the vendor model wraps our payload after it.
+    pub const BASE_ACCESS_OPCODE: u8 = 0xd0;
+
+    /// Telink address field: `netkey_index` -1 marks "local/bound key".
+    pub const NETKEY_INDEX_LOCAL: u16 = 0xFFFF;
+
+    /// Sleep/power write: `[0x00, SLEEP, state]`.
+    pub fn sleep_packet(on: bool) -> Vec<u8> {
+        vec![0x00, SLEEP, u8::from(!on)]
+    }
+
+    /// Brightness write: `[intensity_lo, intensity_hi, BRIGHTNESS]`,
+    /// level scaled 0..1000 as the vendor UI does.
+    pub fn brightness_packet(level: u16) -> Vec<u8> {
+        let value = level.min(1000);
+        vec![(value & 0xFF) as u8, (value >> 8) as u8, BRIGHTNESS]
+    }
+
+    /// Decodes a vendor access payload by its command id.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum VendorStatus {
+        Brightness(u16),
+        Sleep(bool),
+        Other(u8, Vec<u8>),
+    }
+
+    pub fn parse_status(payload: &[u8]) -> VendorStatus {
+        let id = match payload.last() {
+            Some(id) => *id,
+            None => return VendorStatus::Other(0, payload.to_vec()),
+        };
+        match id {
+            BRIGHTNESS if payload.len() >= 2 => {
+                VendorStatus::Brightness(u16::from_le_bytes([payload[0], payload[1]]))
+            }
+            SLEEP if payload.len() >= 2 => VendorStatus::Sleep(payload[1] == 0),
+            other => VendorStatus::Other(other, payload.to_vec()),
+        }
+    }
+}
+
 // ---------- packet parsing ----------
 
 #[derive(Debug, PartialEq, Eq)]

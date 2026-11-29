@@ -130,3 +130,63 @@ opcode включения выхода по логам не восстанови
 
 - Какие именно байты уходят в лампу при смене яркости в Desktop — не захвачено.
 - Отправляется ли `send_secure_network_beacon` мостом и нужен ли он.
+
+## 0007 — Вендорский (Telink) канал света: что восстановлено
+
+Статус: исследование завершено частично; пакеты реализованы в кодеке, на лампе не подтверждены.
+
+### Как Desktop реально включает свет
+
+Лог `logs\2026-11-29.log` и строки бандла `mesh_sdk.services.control` дают поток:
+
+```
+ControlService.set_power      -> encode_sleep_packet      -> send_raw_telink_payload
+ControlService.set_brightness -> encode_brightness_packet -> send_raw_telink_payload
+ControlService.set_cct        -> encode_cct_packet        -> send_raw_telink_payload
+```
+
+То есть вывод идёт **не через Generic Level/OnOff**, а вендорными Telink-пакетами
+в vendor-модели. Наш мост пишет Generic Level, лампа его подтверждает числами,
+но оператор (`LightModeCCT`, `LightModeHSI`) живёт в этом слое.
+
+### Восстановленные константы (таблица строк Nuitka)
+
+```
+SLEEP           = 7
+BRIGHTNESS      = 6
+DIMMING_CURVE   = 8
+TELINK_BASE_ACCESS_OPCODE = 0xD0
+HEADER: extend(netkey_index=-1, little=True, appkey_index, retry_count, response_max, destination)
+```
+
+Формы пакетов (`encode_sleep_packet`, `encode_brightness_packet`):
+
+```
+sleep:      [0x00, SLEEP, is_on]
+brightness: [intensity_lo, intensity_hi, BRIGHTNESS]
+```
+
+Последняя константа — второй октет того же поля, поэтому brightness-пакет
+получается ровно 3 байта.
+
+### Что реализовано
+
+`src/mesh.rs`, модуль `vendor`: константы, `sleep_packet`, `brightness_packet`,
+`parse_status`. Тесты зелёные (60), сборка чистая.
+
+### Что НЕ подтверждено
+
+- Пакет ни разу не отправлен в лампу: `send_raw_telink_payload` идёт поверх
+  vendor-модели `0x0211`, которой мост пока не адресует. Живой прогон
+  (Desktop закрыт) проверял только Generic Level: `set 60 -> 600`, чтение `600`,
+  статусы `82085802` — это стандартный уровень, не вендорский канал.
+- Заголовок Telink (`0xD0` + поля) не проверен на реальном кадре.
+- Трафик на GATT-уровне не захвачен: ETW-трассировка требует прав администратора
+  (`logman ... -ets` -> «Отказано в доступе»).
+
+### Следующий шаг
+
+Отправить `vendor::brightness_packet` и `vendor::sleep_packet` в vendor-модель
+лампы (`dst` = unicast, AID вендорской модели) и посчитать ответ.
+Если `LightModeInfo` в логе Desktop начнёт показывать ненулевой `intensity`
+при закрытом Desktop — канал найден.
