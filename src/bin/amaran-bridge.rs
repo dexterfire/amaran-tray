@@ -710,8 +710,35 @@ fn wait_for_onoff(state: &Arc<Mutex<LampState>>, since: Instant) -> Option<bool>
         let Ok(guard) = state.lock() else {
             return None;
         };
-        if guard.on_updated.is_some_and(|updated| updated >= since) {
-            return guard.on;
+        if let Some(updated) = guard.on_updated {
+            if updated >= since {
+                return guard.on;
+            }
+        }
+    }
+    None
+}
+
+/// Waits until the lamp reports the `expected` on/off state.
+///
+/// A status that only echoes our own target is not proof: the fixture answers a
+/// set with `present` equal to its *current* state, so accepting any fresh
+/// report made `set_sleep` return success while the output stayed off. Only a
+/// `present` that matches the request counts.
+fn wait_for_onoff_matching(
+    state: &Arc<Mutex<LampState>>,
+    since: Instant,
+    expected: bool,
+) -> Option<bool> {
+    for _ in 0..60 {
+        thread::sleep(Duration::from_millis(25));
+        let Ok(guard) = state.lock() else {
+            return None;
+        };
+        if let (Some(updated), Some(on)) = (guard.on_updated, guard.on) {
+            if updated >= since && on == expected {
+                return Some(on);
+            }
         }
     }
     None
@@ -859,14 +886,34 @@ fn ble_worker(
                     // Best effort: a rejection here must not fail the request,
                     // because the standard write above is already applied.
                     if result.is_ok() && vendor_channel {
-                        let mut vendor = mesh::vendor::sleep_packet(level == 0);
-                        vendor.extend_from_slice(&mesh::vendor::brightness_packet(level));
-                        if let Err(error) =
-                            lamp.write_access(&creds, &vendor, &mut sequence)
-                        {
-                            eprintln!("[ble] vendor write: {error}");
-                        } else {
-                            thread::sleep(Duration::from_millis(60));
+                        let selector = mesh::vendor::VENDOR_SELECTOR;
+                        let frames = [
+                            mesh::vendor::access_payload(
+                                selector,
+                                &mesh::vendor::sleep_packet(level == 0),
+                            ),
+                            mesh::vendor::access_payload(
+                                selector,
+                                &mesh::vendor::brightness_packet(level),
+                            ),
+                        ];
+                        for frame in frames {
+                            if verbose {
+                                eprintln!(
+                                    "[ble] vendor write {}",
+                                    frame
+                                        .iter()
+                                        .map(|byte| format!("{byte:02x}"))
+                                        .collect::<String>()
+                                );
+                            }
+                            if let Err(error) =
+                                lamp.write_access(&creds, &frame, &mut sequence)
+                            {
+                                eprintln!("[ble] vendor write: {error}");
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(80));
                         }
                     }
                     if result.is_ok() {
@@ -894,7 +941,8 @@ fn ble_worker(
                 }
                 CommandKind::SetOnOff { on, reply } => {
                     let tid = sequence as u8;
-                    let mut result = Ok(!on);
+                    let since = Instant::now();
+                    let mut result = Err("no OnOff Status from the lamp".to_string());
                     if let Err(error) =
                         lamp.write_access(&creds, &onoff_payload(on, tid), &mut sequence)
                     {
@@ -902,9 +950,13 @@ fn ble_worker(
                     } else if !lamp.is_connected() {
                         result = Err("connection lost while writing".to_string());
                     } else {
-                        match wait_for_onoff(&state, Instant::now()) {
+                        match wait_for_onoff_matching(&state, since, on) {
                             Some(reported) => result = Ok(!reported),
-                            None => result = Err("no OnOff Status from the lamp".to_string()),
+                            None => {
+                                result = Err(format!(
+                                    "lamp did not reach the requested OnOff state (wanted on={on})"
+                                ))
+                            }
                         }
                     }
                     let _ = reply.send(result);

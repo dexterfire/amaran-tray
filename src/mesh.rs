@@ -312,6 +312,29 @@ pub mod vendor {
     /// Telink access opcode base; the vendor model wraps our payload after it.
     pub const BASE_ACCESS_OPCODE: u8 = 0xd0;
 
+    /// Company Identifier (Aputure); little-endian on the wire: `11 02`.
+    pub const COMPANY_ID: u16 = 0x0211;
+
+    /// 6-bit selector inside the 3-octet vendor opcode block.
+    ///
+    /// `0xD0` = `0b1101_0000`: marker `0b11` plus selector `0x10`, so the
+    /// selector is whatever the bundle's base opcode leaves in its low bits.
+    pub const VENDOR_SELECTOR: u16 = (BASE_ACCESS_OPCODE as u16) & 0x3F;
+
+    /// Full access payload for the vendor model: 3-octet opcode, then the
+    /// command body (Mesh Model 3.7.3.1, Table 3.43):
+    /// `[0xC0 | (selector & 0x3F)][company_lo][company_hi][command..]`.
+    ///
+    /// A payload without this prefix is a SIG message, which is why the fixture
+    /// ignored the raw Telink bytes the bridge used to send.
+    pub fn access_payload(vendor_opcode: u16, command: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(3 + command.len());
+        out.push(0xC0 | ((vendor_opcode & 0x3F) as u8));
+        out.extend_from_slice(&COMPANY_ID.to_le_bytes());
+        out.extend_from_slice(command);
+        out
+    }
+
     /// Telink address field: `netkey_index` -1 marks "local/bound key".
     pub const NETKEY_INDEX_LOCAL: u16 = 0xFFFF;
 
