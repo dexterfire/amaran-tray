@@ -723,6 +723,7 @@ fn ble_worker(
     ready: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
     verbose: bool,
+    vendor_channel: bool,
 ) {
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(
@@ -851,6 +852,21 @@ fn ble_worker(
                             ) {
                                 result = Err(error);
                             }
+                        }
+                    }
+                    // Vendor channel: the fixture's output is driven by the
+                    // Telink light payload, not by Generic Level (ADR 0007).
+                    // Best effort: a rejection here must not fail the request,
+                    // because the standard write above is already applied.
+                    if result.is_ok() && vendor_channel {
+                        let mut vendor = mesh::vendor::sleep_packet(level == 0);
+                        vendor.extend_from_slice(&mesh::vendor::brightness_packet(level));
+                        if let Err(error) =
+                            lamp.write_access(&creds, &vendor, &mut sequence)
+                        {
+                            eprintln!("[ble] vendor write: {error}");
+                        } else {
+                            thread::sleep(Duration::from_millis(60));
                         }
                     }
                     if result.is_ok() {
@@ -1525,6 +1541,15 @@ fn main() {
         );
     }
 
+    // Vendor channel is opt-in: it addresses a model the bridge has not yet
+    // proven on hardware (ADR 0007), so it never runs unless asked.
+    let vendor_channel = env::var("AMARAN_BRIDGE_VENDOR")
+        .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if verbose && vendor_channel {
+        eprintln!("[cfg] vendor light channel enabled");
+    }
+
     let (commands, receiver) = channel();
     let ready = Arc::new(AtomicBool::new(false));
     let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1532,7 +1557,7 @@ fn main() {
     let ready_for_ble = ready.clone();
     let error_for_ble = last_error.clone();
     thread::spawn(move || {
-        ble_worker(creds_for_ble, receiver, ready_for_ble, error_for_ble, verbose)
+        ble_worker(creds_for_ble, receiver, ready_for_ble, error_for_ble, verbose, vendor_channel)
     });
 
     let bridge = Arc::new(Bridge {

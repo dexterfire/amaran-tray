@@ -190,3 +190,23 @@ brightness: [intensity_lo, intensity_hi, BRIGHTNESS]
 лампы (`dst` = unicast, AID вендорской модели) и посчитать ответ.
 Если `LightModeInfo` в логе Desktop начнёт показывать ненулевой `intensity`
 при закрытом Desktop — канал найден.
+
+### Живой прогон вендорского канала (Desktop закрыт)
+
+`AMARAN_BRIDGE_SRC=1 AMARAN_BRIDGE_VENDOR=1 amaran-bridge.exe --verbose`
+
+```
+set 90 -> applied 900
+get    -> {"intensity":900,"sleep":false}
+[ble] status 0002 seq 6732: 82088403   <- Level Status 900
+[ble] status 0002 seq 6733: 820401     <- OnOff: on
+```
+
+Вендорский пакет ушёл в лампу (в логе `[ble] vendor write` ошибки нет),
+но ответ ловит по-прежнему Generic Level Status. Вендорский статус не пришёл,
+значит vendor-модель `0x0211` мостом ещё не адресуется: пакет уходит в
+стандартную модель, где его не понимают.
+
+Канал оставлен opt-in (`AMARAN_BRIDGE_VENDOR=1`), чтобы он не влиял на
+работающий Generic-путь. Физический свет при этом не проверен — только
+уровень и OnOff в статусах.
