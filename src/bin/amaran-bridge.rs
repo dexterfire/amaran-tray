@@ -581,6 +581,38 @@ impl Lamp {
         self.write_proxy(&frame)
     }
 
+    /// Sends a Config-model message under the device key.
+    ///
+    /// Binding the vendor model must happen before its messages can reach the
+    /// operator: an unbound model accepts the frame and ignores it.
+    fn write_config(
+        &mut self,
+        creds: &Credentials,
+        payload: &[u8],
+        sequence: &mut u32,
+    ) -> Result<(), String> {
+        let seq = *sequence;
+        save_sequence(seq.wrapping_add(1) & 0x00FF_FFFF)?;
+        *sequence = seq.wrapping_add(1) & 0x00FF_FFFF;
+
+        let message = AccessMessage {
+            net_key: &creds.net_key,
+            key: &creds.device_key,
+            seq,
+            src: source_address(),
+            dst: creds.device.address,
+            ttl: TTL,
+            iv_index: IV_INDEX,
+            app_key: false,
+            aad: None,
+        };
+        let packet = mesh::build_access(&message, payload);
+        let mut frame = Vec::with_capacity(packet.len() + 1);
+        frame.push(0x00);
+        frame.extend_from_slice(&packet);
+        self.write_proxy(&frame)
+    }
+
     fn is_connected(&self) -> bool {
         self.device
             .ConnectionStatus()
@@ -789,6 +821,27 @@ fn ble_worker(
         // Addresses). Without it our frames reach the lamp but its replies never
         // come back, which is exactly `get_intensity` returning null. Measured
         // against the desktop bundle, ADR 0006.
+        let bind_vendor = std::env::var("AMARAN_BRIDGE_BIND_VENDOR")
+            .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        if bind_vendor {
+            let payload = mesh::config_vendor_model_app_bind(
+                creds.device.address,
+                0,
+                mesh::vendor::COMPANY_ID,
+                0x0000,
+            );
+            match lamp.write_config(&creds, &payload, &mut sequence) {
+                Ok(()) => {
+                    if verbose {
+                        eprintln!("[ble] vendor model app bind sent");
+                    }
+                }
+                Err(error) => eprintln!("[ble] vendor model app bind: {error}"),
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+
         if let Err(error) = lamp.apply_proxy_filter(&creds, &mut sequence, verbose) {
             eprintln!("[ble] proxy filter: {error}");
             if verbose {
