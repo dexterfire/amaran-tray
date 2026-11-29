@@ -58,3 +58,75 @@ beacon (`0x01`), который код корректно отбрасывает
 - Веб-морда и тонкий клиент подключаются к тому же порту; отдельного API не требуется,
   пока протокол покрывает операции.
 - `bridge.json` содержит mesh-ключи: он вне репозитория (`.gitignore`) и не попадает в артефакты.
+
+## Отлов трафика Desktop (2026-11-29, 12:12–12:14)
+
+Desktop запущен, лампу включили и поставили 70 % через его WebSocket.
+Читался `%APPDATA%\amaran Desktop\logs\mesh-sdk-2026-11-29.log` и `logs\2026-11-29.log`.
+
+### Что подтвердилось
+
+Порядок подключения Desktop, строго по времени:
+
+```
+12:13:00.830  proxy login ble_connect_succeeded local_source=0x0001
+12:13:00.831  proxy login wait_beacon_start
+12:13:00.871  proxy login wait_beacon_result network_id=3E092E7D9653F8CE
+12:13:00.871  proxy login send_secure_network_beacon
+12:13:00.976  proxy login set_proxy_filter_start addresses=['0x0001','0xFFFF']
+12:13:01.010  proxy filter response step=set_type   status=WHITELIST list_size=0
+12:13:01.050  proxy filter response step=add_addresses status=WHITELIST list_size=2
+12:13:01.051  proxy login set_proxy_filter_success
+12:13:01.052  proxy login succeeded
+```
+
+Наш мост повторяет эту последовательность, кроме `send_secure_network_beacon`:
+позиции 1–2 и 4–8 сделаны, beacon не отправляется — он приходит от лампы
+и уже используется для проверки `network_id`.
+
+### Главная находка: лампа живёт в режиме CCT, а не в Generic OnOff
+
+`logs\2026-11-29.log` пишет состояние выхода только в вендорской модели:
+
+```
+restore_default_state: LightModeInfo(type=<LightModeType.CCT: 0>,
+  info=LightModeCCT(gm=100, cct=3300, intensity=400, sleep=False))
+```
+
+Это единственное место, где виден реальный «горит/не горит». Строки
+`LightingService` в бандле (`decode_light_mode_hex`, `_destination_address`,
+`_resolve_gm_flag`) подтверждают: выход управляется полем режима цвета —
+`type`, `gm`, `cct`, `intensity`, `sleep`, — а не `Level Status`/`OnOff Status`.
+
+Наш мост пишет стандартную Generic Level/OnOff. Лампа их принимает и
+возвращает числа (`8208b400` для 180), но `LightModeInfo` при этом остаётся
+`intensity=0, sleep=True`, и физического света нет. Это и есть объяснение
+«работает только с Desktop»: Desktop после подключения восстанавливает
+`LightModeCCT`, мост — нет.
+
+### Команды яркости Desktop в лог не пишет
+
+`grep -c` по `set_intensity|level_set|onoff|sleep|Brightness` в mesh-логе — 0.
+В логе видны только `getProductInfo`, `getCurrentBleVersion`, `getCurrentMenu`
+(по 33–51 вызова) и listen-операции. Сырых байтов кадров нет:
+`payload|frame|raw=|hex` — 1 совпадение из 687 строк. То есть байтовый
+opcode включения выхода по логам не восстановить.
+
+### Что это значит для дальнейшей работы
+
+Нужен вендорский opcode `set LightModeCCT`. Пути к нему:
+
+1. записать трафик на GATT-уровне (Bleak/`logman`/ETW Bluetooth) при
+   переключении яркости в Desktop — даст точные байты;
+2. дизассемблировать `mesh_sdk.services.lighting` из Nuitka-сборки
+   (сложно: C-компиляция, не байткод);
+3. подобрать opcode перебором по вендорской модели `0x0211` на лампе.
+
+`restore_default_state` пишется при каждом подключении — это готовая
+точка наблюдения: если мост начнёт писать вендорский режим, в логе Desktop
+это будет видно как `intensity` и `sleep`, отличные от нуля.
+
+### Не проверено
+
+- Какие именно байты уходят в лампу при смене яркости в Desktop — не захвачено.
+- Отправляется ли `send_secure_network_beacon` мостом и нужен ли он.
