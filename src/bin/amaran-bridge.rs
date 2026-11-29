@@ -995,7 +995,11 @@ fn vendor_bodies(level: u16) -> Vec<Vec<u8>> {
         ],
         "raw" => vec![value.to_le_bytes().to_vec()],
         _ => vec![
-            mesh::vendor::sleep_packet(level == 0),
+            // `sleep_packet(on)` writes "sleeping" when `on` is false, so the
+            // argument is "the lamp should be lit", not "the lamp is off".
+            // Passing `level == 0` inverted it: every brightness change sent
+            // sleep=1 and the fixture went dark (observed live).
+            mesh::vendor::sleep_packet(level > 0),
             mesh::vendor::brightness_packet(level),
         ],
     }

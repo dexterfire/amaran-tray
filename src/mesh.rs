@@ -792,6 +792,25 @@ mod tests {
     }
 
     #[test]
+    fn vendor_sleep_packet_marks_sleep_only_when_the_lamp_should_be_dark() {
+        // `on == true` means "the lamp should be lit", so the sleep octet is 0.
+        // Passing the inverse made every brightness change put the fixture to
+        // sleep, which was observed live (bridge reported sleep=true after a
+        // 42 % write).
+        assert_eq!(vendor::sleep_packet(true)[2], 0x00);
+        assert_eq!(vendor::sleep_packet(false)[2], 0x01);
+    }
+
+    #[test]
+    fn vendor_access_payload_carries_three_octet_opcode_and_company_id() {
+        let payload = vendor::access_payload(vendor::VENDOR_SELECTOR, &[0x00, 0x07, 0x00]);
+        assert_eq!(payload.len(), 6);
+        assert_eq!(payload[0], 0xC0 | (vendor::VENDOR_SELECTOR as u8 & 0x3F));
+        assert_eq!(&payload[1..3], &[0x11, 0x02]);
+        assert_eq!(&payload[3..], &[0x00, 0x07, 0x00]);
+    }
+
+    #[test]
     fn config_model_app_bind_targets_element_model_and_key() {
         let payload = config_model_app_bind(0x0002, 0x0001, 0x0000);
         assert_eq!(payload.len(), 8);
