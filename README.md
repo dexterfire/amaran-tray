@@ -1,6 +1,6 @@
 # Amaran Tray
 
-Крошечная утилита для Windows: иконка в трее, один ползунок яркости и глобальные хоткеи `+10 %` / `−10 %` для лампы Aputure Amaran. Работает через локальный WebSocket Amaran Desktop, без Node/Electron.
+Крошечная утилита для Windows: иконка в трее, один ползунок яркости и глобальные хоткеи `+10 %` / `−10 %` для лампы Aputure Amaran. Работает через локальный WebSocket Amaran Desktop или через `amaran-bridge` (тот же протокол, но команды идут прямо в лампу по Bluetooth LE mesh), без Node/Electron.
 
 **EN:** Amaran Tray is a tiny Windows tray utility for Aputure Amaran lights — a brightness slider in a tray popover plus two global ±10 % hotkeys over the local Amaran Desktop WebSocket. No Node/Electron runtime, portable `config.json` next to the `.exe`, roughly 1 MB idle working set after trim, Windows 10/11 x64 only, brightness only (no CCT/HSI/effects), MIT licensed.
 
@@ -17,8 +17,8 @@
 ## Требования
 
 - Windows 10/11 x64;
-- запущенный **Amaran Desktop** (локальный WS на `ws://127.0.0.1:12345`);
-- лампа сопряжена с Amaran Desktop.
+- запущенный **Amaran Desktop** (локальный WS на `ws://127.0.0.1:12345`) — либо `amaran-bridge.exe` на том же порту (см. «Мост (amaran-bridge)»). Мосту достаточно один раз импортировать креды из Amaran Desktop, после чего установленный Desktop не нужен;
+- лампа сопряжена с Amaran Desktop (для режима через Desktop — обязательно, для моста — только на момент импорта кредов).
 
 ## Сборка
 
@@ -26,7 +26,7 @@
 cargo build --release
 ```
 
-Готовый файл: `target\release\amaran-tray.exe` (~0.41 МБ). Положите его в любую папку пользователя вместе с `config.json` (создаётся при первом запуске) и, по желанию, `icon.ico` (иначе используется системная иконка). Права администратора не нужны.
+Готовый файл: `target\release\amaran-tray.exe` (~0.42 МБ). Рядом собирается `target\release\amaran-bridge.exe` (~1.4 МБ) — см. «Мост (amaran-bridge)». Положите нужный `.exe` в любую папку пользователя вместе с `config.json` (создаётся при первом запуске) и, по желанию, `icon.ico` (иначе используется системная иконка). Права администратора не нужны.
 
 ## Использование
 
@@ -57,10 +57,38 @@ cargo build --release
 
 Используется CLI-формат `amaran-cli` (WebSocket JSON, `version: 1`): `get_fixture_list`, `get_intensity`, `set_intensity` с `args.intensity = процент × 10` (0–1000). Токен не требуется. Вендорский `version: 2` с `token` — другой протокол и здесь не используется. Подробности и доказательства — в `docs/adr/0002-backend.md`.
 
+## Мост (amaran-bridge)
+
+Второй бинарь `amaran-bridge.exe` — тот же WS-протокол `version: 1` на `ws://127.0.0.1:12345`, но команды уходят в лампу напрямую по Bluetooth LE mesh, без запущенного Amaran Desktop (а после `--import-keys` — и без установленного). Трей не отличает мост от Desktop: контракт порта не менялся, `config.json` и настройки те же.
+
+Зачем: `set_intensity` через Amaran Desktop на этой лампе возвращает `code: 0` и не меняет уровень (`docs/adr/0004-direct-ble.md`, п. 16).
+
+```powershell
+amaran-bridge.exe --import-keys  # разовый импорт кредов из Amaran Desktop в bridge.json
+amaran-bridge.exe                # слушает 127.0.0.1:12345
+amaran-bridge.exe --verbose      # то же + диагностика в stderr
+```
+
+Порт переопределяется `AMARAN_BRIDGE_PORT` или `--port=<N>` (принимается и `--port N`). Адрес источника mesh-кадра переопределяется `AMARAN_BRIDGE_SRC` (по умолчанию `0x0001`).
+
+- **Адрес источника и proxy-фильтр:** Mesh Proxy пересылает в Data Out только PDU, чей источник есть в его filter list. Amaran Desktop ставит whitelist `['0x0001','0xFFFF']`, и он переживает его сессию. С чужим источником (например `0x00FF`) команды доходят, а ответы лампы — нет, поэтому `get_intensity` возвращает ошибку. `AMARAN_BRIDGE_SRC=1` совпадает с установленным списком; замер и разбор — `docs/adr/0006-autonomous-backend.md`.
+
+- **Эксклюзивность:** Amaran Desktop не должен держать лампу, пока работает мост, и наоборот — порт `12345` занимает кто-то один, а при подключённом Desktop лампа не отдаёт mesh proxy второму клиенту.
+- **Креды:** база Amaran Desktop (`%APPDATA%\amaran Desktop\80619421_secure_id\amaran.db`, таблицы `mesh` и `fixtures`) читается **только на чтение**; обратной записи нет. `--import-keys` один раз копирует оттуда ключи в `bridge.json` рядом с `.exe` — после этого мост читает только `bridge.json`, и Amaran Desktop не обязан быть ни запущен, ни установлен. Если `bridge.json` нет, мост берёт креды из базы Desktop напрямую. Поля файла: `net_key`, `app_key`, `device_key` (hex) и необязательные `name`, `node_id`, `node_address`, `mac`.
+- **`bridge.json` — секрет:** в нём mesh-ключи сети, приложения и устройства. Файл внесён в `.gitignore` (вместе с `*.seq`); не коммитьте его, не копируйте в issues и не пересылайте. `node_id` там — unicast-адрес лампы текстом (четыре hex-цифры), а не вендорская строка вида `<vendor-id>`; для команд это неважно (мост не маршрутизирует по `node_id`), но список ламп в настройках может не подсветить прежний выбор.
+- **Состояние:** `amaran-bridge.seq` рядом с `.exe` — durable sequence counter для mesh replay protection. Номер резервируется до отправки и пишется атомарно (temp-файл + переименование), поэтому после сбоя возможен пропуск номера, но не повтор. Нет файла — старт с `4000`; файл не читается — мост отказывает в командах, а не сбрасывает счётчик. `bridge.json` и `*.seq` внесены в `.gitignore`: в них ключи и состояние.
+- **Таймауты:** ответ укладывается в 2.5 с — меньше 4-секундного таймаута трея. Команда с истёкшим дедлайном отклоняется (`1005`), старые изменения яркости в очереди вытесняются (`superseded`).
+- **Чтение без кэша:** если свежий `Level Status` не пришёл за окно ожидания, `get_intensity` возвращает `1005`, а не последнее известное значение.
+- **`set_intensity` без числового `args.intensity`** → `1001`. Раньше такое значение молча трактовалось как `0` и гасило лампу.
+- **Память:** ~14 МБ working set / 2.8 МБ private против ~1 МБ у трея; трей не изменился.
+- **Тесты:** WS-слой протокола вынесен в библиотеку (`src/bridge.rs`) и покрыт 8 юнит-тестами на фейковом транспорте; 7 из 8 разбирают ответ трейным `protocol::Reply`, то есть проверяют контракт клиента, а не только форму JSON.
+- Команды прежние: яркость и питание. CCT/HSI/эффекты — вне v1. Решение и замеры — `docs/adr/0005-bridge.md`.
+
 ## Ограничения
 
-- только Windows; Direct BLE не портирован;
-- нужен запущенный Amaran Desktop;
+- только Windows; Direct BLE портирован только как отдельный бинарь `amaran-bridge` (см. «Мост (amaran-bridge)»);
+- нужен запущенный Amaran Desktop, если мост не используется;
+- мост зависит от кредов, импортированных один раз: сброс лампы к заводским настройкам или её перепривязка меняют ключи, и до повторного `--import-keys` мост не работает. Провизн лампы из нашего приложения (PB-GATT со своими ключами) не реализован;
 - только яркость: CCT/HSI/эффекты/сцены не входят в v1;
 - если хоткей занят другой программой, он не регистрируется (ошибка в тултипе трея);
 - повторный запуск молча завершается: сообщения «утилита уже запущена» нет;
@@ -68,7 +96,7 @@ cargo build --release
 
 ## Проверка
 
-`cargo test` — 16 passed, 0 failed: `protocol` 3 (envelope v1, вложенный и плоский reply), `client` 3 (mock-WS `set_intensity` 42 % → 420, `get_fixture_list`, `get_intensity` без request-эха), `config` 4 (дефолты, round-trip, save/load файла, clamp шага), `hotkeys` 6 (parse/format/reject, hex VK, требование модификатора или F-клавиши). `cargo build --release` — без предупреждений.
+`cargo test` — 40 passed, 0 failed: библиотека 24 (`mesh` 13 — тест-векторы Mesh Profile в кодировке BlueZ `unit/test-mesh-crypto.c`, включая побайтовое 8.3.22; `bridge` 8 — WS-конверт и обработчики на фейковом `LampApi`; `protocol` 3 — envelope v1, вложенный и плоский reply) плюс трей 16 (`protocol` 3, `client` 3, `config` 4, `hotkeys` 6). `protocol` компилируется в оба крейта из одного файла, поэтому его три теста входят в оба счёта. `cargo build --release` — без предупреждений; бинари 1.38 МБ (`amaran-bridge.exe`) и 0.42 МБ (`amaran-tray.exe`).
 
 Живой QA на лампе `amaran Verge #1` (2026-11-28): клик по трею открывает и закрывает поповер, второй экземпляр выходит, хоткей `0 % → 10 % → 0 %`, поповер и настройки отрисовываются, состояние `sleep` при смене яркости сохраняется, хоткей `3 % → 13 %` и ползунок `4 % → 40 → 3 %`. Подробности — `docs/qa.md`.
 

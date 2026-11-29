@@ -2,3 +2,9 @@
 /probe/*.png
 *.tmp
 config.json.tmp
+
+# amaran-bridge: holds mesh keys, never commit it
+bridge.json
+*.seq
+*.seq.tmp
+.gigatool/
