@@ -877,6 +877,30 @@ fn ble_worker(
             thread::sleep(Duration::from_millis(300));
         }
 
+        // One-off sweep over the vendor command space on the selector the
+        // fixture answers on. Every reply is logged by handle_notification, so a
+        // command that is real shows up as a status other than 82 04 / 82 08 /
+        // c4 11 02 00. Diagnostics only: never runs unless asked.
+        let probe_vendor = std::env::var("AMARAN_BRIDGE_PROBE_VENDOR")
+            .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        if probe_vendor {
+            eprintln!(
+                "[probe] sweeping vendor bodies on selector {:#04x}",
+                mesh::vendor::VENDOR_SELECTOR
+            );
+            for command in 0u16..=255 {
+                let body = [command as u8, 0x00];
+                let frame = mesh::vendor::access_payload(mesh::vendor::VENDOR_SELECTOR, &body);
+                if let Err(error) = lamp.write_access(&creds, &frame, &mut sequence) {
+                    eprintln!("[probe] {command:#04x}: {error}");
+                    break;
+                }
+                thread::sleep(Duration::from_millis(140));
+            }
+            eprintln!("[probe] sweep done");
+        }
+
         ready.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = last_error.lock() {
             *guard = None;
