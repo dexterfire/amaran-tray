@@ -378,6 +378,63 @@ pub mod vendor {
     }
 }
 
+/// Telink proprietary control layer, access opcode `0x26`.
+///
+/// The fixture acknowledges the SIG Generic OnOff and Light Lightness models but
+/// never gates its emitter from them: `OnOff SET off` is answered with
+/// `present = 0` while the LED stays lit (measured 2026-11-29). Every physical
+/// control rides this 10-byte packed payload instead, where the first octet is a
+/// modulo-256 checksum of the remaining nine.
+pub mod telink {
+    /// Access opcode carrying every physical control.
+    pub const ACCESS_OPCODE: u8 = 0x26;
+
+    /// `cmd_type` octets; the top bit is set on outbound commands.
+    pub const CMD_ONOFF: u8 = 0x8C;
+    pub const CMD_BRIGHTNESS: u8 = 0x8F;
+    pub const CMD_STATUS_REQUEST: u8 = 0x0E;
+
+    /// Packs `low64` and `high16` little-endian and prepends the checksum.
+    fn packet(low64: u64, high16: u16) -> [u8; 10] {
+        let mut bytes = [0u8; 10];
+        bytes[..8].copy_from_slice(&low64.to_le_bytes());
+        bytes[8..].copy_from_slice(&high16.to_le_bytes());
+        bytes[0] = 0;
+        bytes[0] = bytes
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        bytes
+    }
+
+    /// On/off write: the flag is the low bit of the `cmd_type` field.
+    pub fn on_off(on: bool) -> [u8; 10] {
+        let flag = u16::from(on as u8);
+        packet(0, (u16::from(CMD_ONOFF)) << 8 | flag)
+    }
+
+    /// Brightness write, intensity scaled 0..1000: the low two bits ride in the
+    /// top of `low64`, the remaining eight in the low octet of `high16`.
+    pub fn brightness(intensity: u16) -> [u8; 10] {
+        let value = intensity.min(1000);
+        let low64 = u64::from(value & 0x03) << 62;
+        let high16 = (u16::from(CMD_BRIGHTNESS)) << 8 | ((value >> 2) & 0xFF);
+        packet(low64, high16)
+    }
+
+    /// Status request: `cmd_type` only, no value.
+    pub fn status_request() -> [u8; 10] {
+        packet(0, (u16::from(CMD_STATUS_REQUEST)) << 8)
+    }
+
+    /// Full access payload: opcode `0x26` followed by the packed packet.
+    pub fn access_payload(packet: &[u8; 10]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(11);
+        out.push(ACCESS_OPCODE);
+        out.extend_from_slice(packet);
+        out
+    }
+}
+
 // ---------- packet parsing ----------
 
 #[derive(Debug, PartialEq, Eq)]
@@ -808,6 +865,42 @@ mod tests {
         assert_eq!(payload[0], 0xC0 | (vendor::VENDOR_SELECTOR as u8 & 0x3F));
         assert_eq!(&payload[1..3], &[0x11, 0x02]);
         assert_eq!(&payload[3..], &[0x00, 0x07, 0x00]);
+    }
+
+    #[test]
+    fn telink_on_off_writes_the_flag_and_a_valid_checksum() {
+        assert_eq!(telink::on_off(true), [0x8D, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x8C]);
+        assert_eq!(telink::on_off(false), [0x8C, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x8C]);
+    }
+
+    #[test]
+    fn telink_brightness_splits_the_intensity_across_two_fields() {
+        // 1000 = 0b1111_1010: low two bits 0b10 ride in low64, the rest in high16.
+        assert_eq!(
+            telink::brightness(1000),
+            [0x89, 0, 0, 0, 0, 0, 0, 0, 0xFA, 0x8F]
+        );
+        assert_eq!(telink::brightness(0), [0x8F, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x8F]);
+    }
+
+    #[test]
+    fn telink_checksum_is_the_modulo_256_sum_of_the_other_nine_octets() {
+        for intensity in [0u16, 1, 2, 3, 4, 500, 999, 1000] {
+            let packet = telink::brightness(intensity);
+            let sum = packet[1..]
+                .iter()
+                .fold(0u8, |acc, byte| acc.wrapping_add(*byte));
+            assert_eq!(packet[0], sum, "intensity {intensity}");
+        }
+    }
+
+    #[test]
+    fn telink_access_payload_prefixes_the_opcode() {
+        let payload = telink::access_payload(&telink::status_request());
+        assert_eq!(payload.len(), 11);
+        assert_eq!(payload[0], 0x26);
+        assert_eq!(payload[9], 0x00);
+        assert_eq!(payload[10], 0x0E);
     }
 
     #[test]

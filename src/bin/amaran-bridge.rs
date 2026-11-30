@@ -271,7 +271,29 @@ struct LampState {
 }
 
 fn note_status(state: &Arc<Mutex<LampState>>, payload: &[u8]) {
+    // Telink `0x26` replies are opaque for now: log the raw payload so a live
+    // run shows whether the fixture answers the control frames at all.
+    if payload.first() == Some(&mesh::telink::ACCESS_OPCODE) && telink_channel() {
+        eprintln!(
+            "[ble] telink status {}",
+            payload
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        return;
+    }
     if payload.len() < 2 || payload[0] & 0x80 == 0 {
+        return;
+    }
+    // Light Lightness Status (`0x4E`) is a one-octet opcode followed by the
+    // present value, so it cannot share the two-octet path below.
+    if payload[0] == 0x4E && payload.len() >= 3 {
+        let level = u16::from_le_bytes([payload[1], payload[2]]);
+        if let Ok(mut guard) = state.lock() {
+            guard.level = Some(level.min(1000));
+            guard.updated = Some(Instant::now());
+        }
         return;
     }
     let opcode = (u16::from(payload[0]) << 8) | u16::from(payload[1]);
@@ -1016,6 +1038,31 @@ fn ble_worker(
                             thread::sleep(Duration::from_millis(80));
                         }
                     }
+                    // Telink 0x26 channel: the fixture answers this opcode and
+                    // ignores the SIG Generic writes above for its emitter
+                    // (`mesh::telink`). Opt-in while it is being validated.
+                    if result.is_ok() && telink_channel() {
+                        let frames = [
+                            telink_frame(&mesh::telink::on_off(level > 0)),
+                            telink_frame(&mesh::telink::brightness(level)),
+                        ];
+                        for frame in frames {
+                            if verbose {
+                                eprintln!(
+                                    "[ble] telink write {}",
+                                    frame
+                                        .iter()
+                                        .map(|byte| format!("{byte:02x}"))
+                                        .collect::<String>()
+                                );
+                            }
+                            if let Err(error) = lamp.write_access(&creds, &frame, &mut sequence) {
+                                eprintln!("[ble] telink write: {error}");
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                    }
                     if result.is_ok() {
                         if let Ok(mut guard) = state.lock() {
                             guard.level = Some(level);
@@ -1030,7 +1077,33 @@ fn ble_worker(
                 }
                 CommandKind::GetLevel { reply } => {
                     let since = Instant::now();
-                    let result = match lamp.write_access(&creds, &OP_LEVEL_GET, &mut sequence) {
+                    // Ask on the Telink channel first: it is the layer that
+                    // owns the physical output, and a reply here is the only
+                    // objective sign that the fixture implements `0x26`.
+                    if telink_channel() {
+                        let frame = telink_frame(&mesh::telink::status_request());
+                        if let Err(error) = lamp.write_access(&creds, &frame, &mut sequence) {
+                            eprintln!("[ble] telink status request: {error}");
+                        }
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                    // Light Lightness Get (`0x4B`) when the lightness channel
+                    // drives the writes; otherwise Generic Level Get.
+                    let get_payload = if lightness_channel() {
+                        vec![0x4B]
+                    } else {
+                        OP_LEVEL_GET.to_vec()
+                    };
+                    if verbose {
+                        eprintln!(
+                            "[ble] get {}",
+                            get_payload
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>()
+                        );
+                    }
+                    let result = match lamp.write_access(&creds, &get_payload, &mut sequence) {
                         Ok(()) => match wait_for_level(&state, since) {
                             Some(level) => Ok(level),
                             None => Err("no Level Status from the lamp".to_string()),
@@ -1110,6 +1183,38 @@ fn vendor_bodies(level: u16) -> Vec<Vec<u8>> {
     }
 }
 
+/// Telink `0x26` channel: opt-in while its payload layout is being validated
+/// against the fixture.
+fn telink_channel() -> bool {
+    matches!(
+        std::env::var("AMARAN_BRIDGE_TELINK").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
+/// How the 10-byte Telink packet is framed. The reference implementations put it
+/// behind the one-octet opcode `0x26`; the fixture may instead want the same
+/// packet inside the 3-octet vendor opcode our vendor channel already used.
+/// `AMARAN_BRIDGE_TELINK_ENCAP=vendor` selects that form for a live comparison.
+fn telink_frame(packet: &[u8; 10]) -> Vec<u8> {
+    match std::env::var("AMARAN_BRIDGE_TELINK_ENCAP").as_deref() {
+        Ok("vendor") => mesh::vendor::access_payload(vendor_selector(), packet),
+        _ => mesh::telink::access_payload(packet),
+    }
+}
+
+/// Light Lightness channel (`0x1300` in the fixture's composition data).
+///
+/// The bridge has only ever driven Generic Level (`0x82 0x07`), which the
+/// fixture acknowledges without gating its emitter. `AMARAN_BRIDGE_LIGHTNESS=1`
+/// switches the brightness writes to Light Lightness Set (`0x4C`).
+fn lightness_channel() -> bool {
+    matches!(
+        std::env::var("AMARAN_BRIDGE_LIGHTNESS").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
 fn vendor_selector() -> u16 {
     let Ok(value) = std::env::var("AMARAN_BRIDGE_VENDOR_SEL") else {
         return mesh::vendor::VENDOR_SELECTOR;
@@ -1127,6 +1232,14 @@ fn vendor_selector() -> u16 {
 }
 
 fn level_payload(level: u16, tid: u8) -> Vec<u8> {
+    // Light Lightness Set (`0x4C`) carries present + TID, same shape as Generic
+    // Level Set but addressed to the `0x1300` server.
+    if lightness_channel() {
+        let mut payload = vec![0x4C];
+        payload.extend_from_slice(&(level as i16).to_le_bytes());
+        payload.push(tid);
+        return payload;
+    }
     let mut payload = vec![0x82, OP_LEVEL_SET];
     payload.extend_from_slice(&(level as i16).to_le_bytes());
     payload.push(tid);
