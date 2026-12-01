@@ -47,6 +47,33 @@ const TTL: u8 = 5;
 /// Default unicast source: distinct from Desktop's (0x0001) replay window.
 const SRC_DEFAULT: u16 = 0x00FF;
 
+/// GATT write timeout of the legacy paths. Kept as it was: only the
+/// brightness-only mode passes its own remaining budget.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Source address brightness-only mode requires, never substitutes.
+///
+/// The fixture's Mesh Proxy forwards statuses only to sources on the whitelist
+/// Amaran Desktop installs (measured: `0x0001` and `0xFFFF`), and the lamp's
+/// replies arrive addressed to `0x0001` (2026-12-01 evidence, §1). With the
+/// default `0x00FF` every write is applied and no status ever comes back, so
+/// the mode can never confirm what it wrote. Other sources with one more
+/// whitelist entry are plausible but have not been measured, so the operator
+/// has to name `0x0001` explicitly instead of the bridge quietly adopting it.
+const BRIGHTNESS_SOURCE: u16 = 0x0001;
+
+/// Parses `AMARAN_BRIDGE_SRC`: decimal, or hex with a `0x` prefix.
+fn parse_source_address(value: &str) -> Option<u16> {
+    let trimmed = value.trim();
+    match trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        Some(hex) => u16::from_str_radix(hex, 16).ok(),
+        None => trimmed.parse().ok(),
+    }
+}
+
 /// Source address used in every frame we send.
 ///
 /// The fixture's Mesh Proxy keeps a proxy filter list. Amaran Desktop installs
@@ -58,20 +85,57 @@ fn source_address() -> u16 {
     let Ok(value) = std::env::var("AMARAN_BRIDGE_SRC") else {
         return SRC_DEFAULT;
     };
-    let trimmed = value.trim();
-    let parsed = if let Some(hex) = trimmed.strip_prefix("0x") {
-        u16::from_str_radix(hex, 16)
-    } else {
-        trimmed.parse()
-    };
-    match parsed {
-        Ok(address) => address,
-        Err(_) => {
+    match parse_source_address(&value) {
+        Some(address) => address,
+        None => {
             eprintln!("[cfg] AMARAN_BRIDGE_SRC={value:?} is not a number, using {SRC_DEFAULT:#06x}");
             SRC_DEFAULT
         }
     }
 }
+
+/// Why brightness-only mode cannot run with this `AMARAN_BRIDGE_SRC` value.
+///
+/// Decided from the environment before any BLE operation, and never by
+/// substituting the required address.
+fn brightness_source_error(value: Option<&str>) -> Option<String> {
+    let requirement = format!(
+        "AMARAN_BRIDGE_TELINK_BRIGHTNESS requires AMARAN_BRIDGE_SRC={BRIGHTNESS_SOURCE} \
+         (0x{BRIGHTNESS_SOURCE:04X}): the proxy whitelist Amaran Desktop installs forwards the \
+         lamp's statuses to that address, and without them a brightness write can never be \
+         confirmed"
+    );
+    match value {
+        None => Some(format!(
+            "{requirement}; AMARAN_BRIDGE_SRC is not set (the default is {SRC_DEFAULT:#06x})"
+        )),
+        Some(text) => match parse_source_address(text) {
+            Some(BRIGHTNESS_SOURCE) => None,
+            Some(other) => Some(format!(
+                "{requirement}; AMARAN_BRIDGE_SRC={text:?} is {other:#06X}"
+            )),
+            None => Some(format!(
+                "{requirement}; AMARAN_BRIDGE_SRC={text:?} is not a number"
+            )),
+        },
+    }
+}
+
+/// Why `address` cannot be the destination of an access message.
+///
+/// A group, virtual or all-nodes destination reaches several lamps at once and
+/// cannot be confirmed by the readback of the one lamp this bridge follows, so
+/// the frame is refused before it reaches the GATT layer.
+fn destination_error(address: u16) -> Option<String> {
+    if mesh::is_unicast_address(address) {
+        return None;
+    }
+    Some(format!(
+        "node address {address:#06X} is not a unicast address (0x0001..=0x7FFF): a group, \
+         virtual or fixed group destination cannot be confirmed by one lamp's readback"
+    ))
+}
+
 const IV_INDEX: u32 = 0;
 
 // ---------- configuration ----------
@@ -268,19 +332,83 @@ struct LampState {
     on: Option<bool>,
     updated: Option<Instant>,
     on_updated: Option<Instant>,
+    /// Latest Telink `0x26` status, a plane of its own: never folded into
+    /// `level`/`on`, because the SIG statuses above contradict it on this
+    /// fixture (2026-12-01 readback evidence, §6).
+    telink: Option<TelinkReadback>,
+    /// Why the last Telink status was rejected, so a readback timeout can say
+    /// whether the lamp answered with something that did not decode.
+    telink_error: Option<String>,
 }
 
-fn note_status(state: &Arc<Mutex<LampState>>, payload: &[u8]) {
-    // Telink `0x26` replies are opaque for now: log the raw payload so a live
-    // run shows whether the fixture answers the control frames at all.
-    if payload.first() == Some(&mesh::telink::ACCESS_OPCODE) && telink_channel() {
-        eprintln!(
-            "[ble] telink status {}",
-            payload
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        );
+/// One decoded Telink status, kept with the sequence number that carried it.
+#[derive(Clone, Copy, Debug)]
+struct TelinkReadback {
+    state: mesh::telink::State,
+    /// Access sequence of the frame. A retransmission repeats it, so "newer"
+    /// is what separates a fresh answer from a repeated one.
+    seq: u32,
+    /// Local arrival time: the same freshness rule `wait_for_level` uses.
+    at: Instant,
+}
+
+/// Whether `candidate` supersedes `previous` in the snapshot.
+///
+/// The lamp retransmits frames, and a retransmission keeps its access sequence,
+/// so an equal sequence is a repeat of what is already stored and must not
+/// overwrite it.
+fn readback_is_newer(previous: Option<&TelinkReadback>, candidate: &TelinkReadback) -> bool {
+    previous.map_or(true, |previous| {
+        mesh::seq_is_newer(candidate.seq, previous.seq)
+    })
+}
+
+fn note_status(state: &Arc<Mutex<LampState>>, payload: &[u8], seq: u32, modes: Modes) {
+    // A Telink status is `0x26` (or `0x27`) plus the 10-byte packed packet. It
+    // is a different plane from the SIG statuses below and the only readback of
+    // the level the brightness-only mode writes.
+    if let Some(packet) = mesh::telink::status_packet(payload) {
+        if modes.telink {
+            eprintln!(
+                "[ble] telink status {}",
+                payload
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            );
+        }
+        if !(modes.telink || modes.telink_brightness) {
+            return;
+        }
+        match mesh::telink::decode_state(packet) {
+            Ok(decoded) => {
+                let candidate = TelinkReadback {
+                    state: decoded,
+                    seq,
+                    at: Instant::now(),
+                };
+                if let Ok(mut guard) = state.lock() {
+                    if readback_is_newer(guard.telink.as_ref(), &candidate) {
+                        guard.telink = Some(candidate);
+                    }
+                    guard.telink_error = None;
+                }
+                eprintln!(
+                    "[ble] telink readback awake={} mode={:?} intensity={} cct={:?} gm={:?}",
+                    decoded.awake,
+                    decoded.mode,
+                    decoded.intensity,
+                    decoded.cct_kelvin,
+                    decoded.gm
+                );
+            }
+            Err(error) => {
+                eprintln!("[ble] telink status ignored: {error}");
+                if let Ok(mut guard) = state.lock() {
+                    guard.telink_error = Some(error.to_string());
+                }
+            }
+        }
         return;
     }
     if payload.len() < 2 || payload[0] & 0x80 == 0 {
@@ -355,6 +483,97 @@ fn wait_op<T: windows::core::RuntimeType>(
     }
 }
 
+/// How far one GATT write got, as far as the stack can honestly tell.
+///
+/// The distinction is the whole point: a call the stack refused says nothing
+/// left the process, while a started write whose result never arrived may well
+/// have reached the lamp. Reporting the second one as "not applied" is a lie
+/// about a lamp that may already have changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    /// The stack reported `Success`.
+    Sent,
+    /// Refused before the stack took the frame: nothing left the process.
+    NotSent(String),
+    /// The stack took the frame but never reported `Success` (deadline, cancel,
+    /// invalidated connection, protocol status). It may or may not have reached
+    /// the lamp.
+    InDoubt(String),
+}
+
+impl WriteOutcome {
+    /// The legacy contract, unchanged: `Ok` only for a confirmed `Success`, with
+    /// the messages the 5 s paths have always produced.
+    fn into_result(self) -> Result<(), String> {
+        match self {
+            Self::Sent => Ok(()),
+            Self::NotSent(reason) | Self::InDoubt(reason) => Err(reason),
+        }
+    }
+}
+
+/// What became of one started write. Deliberately not a `Result`: a missing
+/// result never means the frame stayed here.
+enum WriteCompletion {
+    /// The stack reported this status.
+    Reported(GattCommunicationStatus),
+    /// No result within the deadline; `Cancel` was called (best effort).
+    TimedOut,
+    /// The operation reported itself canceled.
+    Canceled,
+    /// The operation or its status query failed.
+    Failed(String),
+}
+
+fn write_outcome(completion: WriteCompletion) -> WriteOutcome {
+    match completion {
+        WriteCompletion::Reported(GattCommunicationStatus::Success) => WriteOutcome::Sent,
+        WriteCompletion::Reported(status) => {
+            WriteOutcome::InDoubt(format!("write rejected: {status:?}"))
+        }
+        WriteCompletion::TimedOut => {
+            WriteOutcome::InDoubt("write async: operation timed out".to_string())
+        }
+        WriteCompletion::Canceled => {
+            WriteOutcome::InDoubt("write async: operation canceled".to_string())
+        }
+        WriteCompletion::Failed(error) => WriteOutcome::InDoubt(format!("write async: {error}")),
+    }
+}
+
+/// Waits for a started GATT write and, on the deadline, cancels it.
+///
+/// `Cancel` only keeps an abandoned operation from outliving the command: the
+/// stack may already have handed the frame to the controller, so a canceled
+/// write is unknown, never "not sent".
+fn wait_write(
+    operation: &windows_future::IAsyncOperation<GattCommunicationStatus>,
+    timeout: Duration,
+) -> WriteCompletion {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match operation.Status() {
+            Ok(windows_future::AsyncStatus::Completed) => {
+                return match operation.GetResults() {
+                    Ok(status) => WriteCompletion::Reported(status),
+                    Err(error) => WriteCompletion::Failed(error.to_string()),
+                }
+            }
+            Ok(windows_future::AsyncStatus::Canceled) => return WriteCompletion::Canceled,
+            Ok(windows_future::AsyncStatus::Error) => {
+                return WriteCompletion::Failed("operation failed".to_string())
+            }
+            Ok(_) => {}
+            Err(error) => return WriteCompletion::Failed(error.to_string()),
+        }
+        if Instant::now() >= deadline {
+            let _ = operation.Cancel();
+            return WriteCompletion::TimedOut;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 struct Lamp {
     device: BluetoothLEDevice,
     _session: GattSession,
@@ -421,6 +640,7 @@ impl Lamp {
     fn connect(
         creds: &Credentials,
         state: Arc<Mutex<LampState>>,
+        modes: Modes,
         verbose: bool,
     ) -> Result<Self, String> {
         let address = mac_to_address(&creds.device.mac);
@@ -472,6 +692,7 @@ impl Lamp {
                             handle_notification(
                                 &creds_for_handler,
                                 &handler_state,
+                                modes,
                                 &bytes,
                                 verbose_handler,
                             );
@@ -514,18 +735,36 @@ impl Lamp {
     }
 
     fn write_proxy(&mut self, frame: &[u8]) -> Result<(), String> {
-        let writer = DataWriter::new().map_err(|error| error.to_string())?;
-        writer.WriteBytes(frame).map_err(|error| error.to_string())?;
-        let buffer = writer.DetachBuffer().map_err(|error| error.to_string())?;
-        let operation = self
+        self.write_proxy_within(frame, WRITE_TIMEOUT).into_result()
+    }
+
+    /// Same write, but the caller owns the deadline and gets back how far the
+    /// frame actually got.
+    ///
+    /// Everything up to `WriteValueWithOptionAsync` returning is `NotSent`, the
+    /// call having refused the frame. From there on the stack owns it, so no
+    /// outcome below is reported as "not sent". The `NotSent` reasons are the
+    /// messages the legacy paths have always produced, unchanged.
+    fn write_proxy_within(&mut self, frame: &[u8], timeout: Duration) -> WriteOutcome {
+        let writer = match DataWriter::new() {
+            Ok(writer) => writer,
+            Err(error) => return WriteOutcome::NotSent(error.to_string()),
+        };
+        if let Err(error) = writer.WriteBytes(frame) {
+            return WriteOutcome::NotSent(error.to_string());
+        }
+        let buffer = match writer.DetachBuffer() {
+            Ok(buffer) => buffer,
+            Err(error) => return WriteOutcome::NotSent(error.to_string()),
+        };
+        let operation = match self
             .data_in
             .WriteValueWithOptionAsync(&buffer, GattWriteOption::WriteWithoutResponse)
-            .map_err(|error| format!("write: {error}"))?;
-        let status = wait_op(&operation, Duration::from_secs(5)).map_err(|error| format!("write async: {error}"))?;
-        if status != GattCommunicationStatus::Success {
-            return Err(format!("write rejected: {status:?}"));
-        }
-        Ok(())
+        {
+            Ok(operation) => operation,
+            Err(error) => return WriteOutcome::NotSent(format!("write: {error}")),
+        };
+        write_outcome(wait_write(&operation, timeout))
     }
 
     /// Installs the proxy filter that Amaran Desktop installs before it logs in.
@@ -579,10 +818,29 @@ impl Lamp {
     }
 
     fn write_access(&mut self, creds: &Credentials, payload: &[u8], sequence: &mut u32) -> Result<(), String> {
+        self.write_access_within(creds, payload, sequence, WRITE_TIMEOUT)
+            .into_result()
+    }
+
+    /// Sends an access message, refusing any destination that is not one lamp's
+    /// unicast address before a sequence number is spent or a GATT write is
+    /// queued, and reporting how far the frame got.
+    fn write_access_within(
+        &mut self,
+        creds: &Credentials,
+        payload: &[u8],
+        sequence: &mut u32,
+        timeout: Duration,
+    ) -> WriteOutcome {
+        if let Some(error) = destination_error(creds.device.address) {
+            return WriteOutcome::NotSent(error);
+        }
         // Reserve the number before sending: a lost packet is harmless, a reused
         // number is silently dropped by the fixture's replay protection.
         let seq = *sequence;
-        save_sequence(seq.wrapping_add(1) & 0x00FF_FFFF)?;
+        if let Err(error) = save_sequence(seq.wrapping_add(1) & 0x00FF_FFFF) {
+            return WriteOutcome::NotSent(error);
+        }
         *sequence = seq.wrapping_add(1) & 0x00FF_FFFF;
 
         let message = AccessMessage {
@@ -600,7 +858,7 @@ impl Lamp {
         let mut frame = Vec::with_capacity(packet.len() + 1);
         frame.push(0x00);
         frame.extend_from_slice(&packet);
-        self.write_proxy(&frame)
+        self.write_proxy_within(&frame, timeout)
     }
 
     /// Sends a Config-model message under the device key.
@@ -613,6 +871,9 @@ impl Lamp {
         payload: &[u8],
         sequence: &mut u32,
     ) -> Result<(), String> {
+        if let Some(error) = destination_error(creds.device.address) {
+            return Err(error);
+        }
         let seq = *sequence;
         save_sequence(seq.wrapping_add(1) & 0x00FF_FFFF)?;
         *sequence = seq.wrapping_add(1) & 0x00FF_FFFF;
@@ -653,6 +914,7 @@ fn read_buffer(buffer: &windows::Storage::Streams::IBuffer) -> WinResult<Vec<u8>
 fn handle_notification(
     creds: &Credentials,
     state: &Arc<Mutex<LampState>>,
+    modes: Modes,
     data: &[u8],
     verbose: bool,
 ) {
@@ -671,6 +933,11 @@ fn handle_notification(
         return;
     };
     if pdu.ctl {
+        return;
+    }
+    // The brightness-only mode drives exactly one lamp: a status from any other
+    // source is not this lamp's readback and must never confirm a write.
+    if modes.telink_brightness && pdu.src != creds.device.address {
         return;
     }
     let Some(transport) = mesh::parse_transport(&pdu.transport) else {
@@ -724,7 +991,7 @@ fn handle_notification(
             access.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
     }
-    note_status(state, &access);
+    note_status(state, &access, pdu.seq, modes);
 }
 
 // ---------- worker ----------
@@ -824,14 +1091,318 @@ fn wait_for_onoff_matching(
     None
 }
 
+// ---------- Telink readback (brightness-only mode) ----------
+
+/// One status request waits at most this long for its answer. Two attempts, the
+/// two writes and the reply itself stay below the 2.5 s reply deadline the tray
+/// allows (`Bridge::REPLY_TIMEOUT`).
+const TELINK_STATUS_WAIT: Duration = Duration::from_millis(1000);
+const TELINK_STATUS_ATTEMPTS: usize = 2;
+
+/// Room kept free at the end of every command budget for serializing and
+/// queueing the WebSocket reply, so the tray still sees it before its own
+/// timeout expires.
+const REPLY_RESERVE: Duration = Duration::from_millis(150);
+
+/// Shortest status wait still worth starting: below this a retry would spend
+/// budget without a real chance of an answer.
+const MIN_STATUS_ATTEMPT: Duration = Duration::from_millis(250);
+
+/// Poll interval of the status waits.
+const STATUS_POLL: Duration = Duration::from_millis(25);
+
+/// Time left for BLE work on a command whose reply is due at `deadline`.
+///
+/// `None` means the budget is spent: nothing else may be sent, because whatever
+/// the lamp did could no longer reach the tray before it stopped waiting.
+fn operation_budget_at(now: Instant, deadline: Instant) -> Option<Duration> {
+    deadline
+        .saturating_duration_since(now)
+        .checked_sub(REPLY_RESERVE)
+        .filter(|remaining| !remaining.is_zero())
+}
+
+fn operation_budget(deadline: Instant) -> Option<Duration> {
+    operation_budget_at(Instant::now(), deadline)
+}
+
+/// How long one status attempt may wait: the attempt budget, capped by what is
+/// left of the command.
+fn status_wait(remaining: Duration) -> Duration {
+    TELINK_STATUS_WAIT.min(remaining)
+}
+
+/// Whether a second attempt still fits. A retry that could only wait less than
+/// `MIN_STATUS_ATTEMPT` is skipped instead of eating the first answer's place.
+fn retry_allowed(remaining: Duration) -> bool {
+    remaining >= MIN_STATUS_ATTEMPT
+}
+
+fn latest_telink(state: &Arc<Mutex<LampState>>) -> Option<TelinkReadback> {
+    state.lock().ok().and_then(|guard| guard.telink)
+}
+
+/// The "no answer" message, carrying the reason the last status did not decode
+/// when the lamp did answer with something malformed.
+fn telink_timeout_error(state: &Arc<Mutex<LampState>>) -> String {
+    let rejected = state
+        .lock()
+        .ok()
+        .and_then(|guard| guard.telink_error.clone());
+    match rejected {
+        Some(error) => format!("no Telink status from the lamp (last status rejected: {error})"),
+        None => "no Telink status from the lamp".to_string(),
+    }
+}
+
+/// Fresh = arrived after `since` **and** stamped with a sequence newer than
+/// `seen`.
+///
+/// Both halves are needed: the proxy may retransmit a packet (same sequence)
+/// and an old status may be delivered again after a reconnect (same value, old
+/// sequence), and neither is an answer to the write that just happened.
+fn telink_is_fresh(readback: &TelinkReadback, since: Instant, seen: Option<u32>) -> bool {
+    readback.at >= since && seen.map_or(true, |seq| mesh::seq_is_newer(readback.seq, seq))
+}
+
+/// Waits for the first fresh Telink status, without any expectation about its
+/// level, and never past `until`.
+fn wait_for_fresh_telink(
+    state: &Arc<Mutex<LampState>>,
+    since: Instant,
+    seen: Option<u32>,
+    until: Instant,
+) -> Option<TelinkReadback> {
+    loop {
+        if let Some(readback) = latest_telink(state) {
+            if telink_is_fresh(&readback, since, seen) {
+                return Some(readback);
+            }
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        thread::sleep(STATUS_POLL.min(remaining));
+    }
+}
+
+/// Waits for a fresh Telink status whose level matches `level`, and never past
+/// `until`.
+///
+/// A fresh status with another level is not accepted and not treated as a
+/// timeout either: the wait continues in case a later status carries the new
+/// level, and the last mismatch is what gets reported.
+fn wait_for_telink_brightness(
+    state: &Arc<Mutex<LampState>>,
+    since: Instant,
+    baseline: Option<u32>,
+    level: u16,
+    until: Instant,
+) -> Result<TelinkReadback, String> {
+    let mut seen = baseline;
+    let mut reported = None;
+    loop {
+        if let Some(readback) = latest_telink(state) {
+            if telink_is_fresh(&readback, since, seen) {
+                seen = Some(readback.seq);
+                if mesh::telink::readback_matches(readback.state.intensity, level) {
+                    return Ok(readback);
+                }
+                reported = Some(readback.state.intensity);
+            }
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(match reported {
+                Some(value) => {
+                    format!("lamp reports {value}/1000 instead of the requested {level}")
+                }
+                None => telink_timeout_error(state),
+            });
+        }
+        thread::sleep(STATUS_POLL.min(remaining));
+    }
+}
+
+/// What to do when a brightness write's fate is unknown.
+///
+/// Never a repeat: a repeated set is a second change, while a read says what the
+/// lamp actually did with the first.
+const UNKNOWN_WRITE_ADVICE: &str =
+    "read the lamp with get_intensity instead of repeating the set";
+
+/// The error for a brightness write that did not get a confirmed `Success`.
+///
+/// `None` means the stack reported `Success`. The two failures are worded
+/// differently because they are different facts: one says the frame never left
+/// the process, the other says its fate is unknown and only a fresh read can
+/// tell what happened.
+fn brightness_write_failure(outcome: &WriteOutcome) -> Option<String> {
+    match outcome {
+        WriteOutcome::Sent => None,
+        WriteOutcome::NotSent(reason) => Some(format!(
+            "brightness write not applied: the call was refused before the frame was sent: \
+             {reason}"
+        )),
+        WriteOutcome::InDoubt(reason) => Some(format!(
+            "brightness write outcome unknown: {reason}; the frame may have reached the lamp - \
+             {UNKNOWN_WRITE_ADVICE}"
+        )),
+    }
+}
+
+/// The same distinction for a status request, which is a read and may be asked
+/// again: a frame whose fate is unknown is not reported as never sent either.
+fn status_request_failure(outcome: &WriteOutcome) -> Option<String> {
+    match outcome {
+        WriteOutcome::Sent => None,
+        WriteOutcome::NotSent(reason) => Some(format!("status request not sent: {reason}")),
+        WriteOutcome::InDoubt(reason) => Some(format!("status request outcome unknown: {reason}")),
+    }
+}
+
+/// Sends a Telink status request and waits for the answer, inside `deadline`.
+///
+/// `expected == None` returns the first fresh status (`get_intensity`,
+/// `get_sleep`); `Some(level)` returns only a status that reports that level
+/// (`set_intensity`). A lost status request is retried once, and only while the
+/// remaining budget can still carry a whole attempt; a request that went
+/// through but is answered with another level is a mismatch.
+fn request_telink_status(
+    lamp: &mut Lamp,
+    creds: &Credentials,
+    sequence: &mut u32,
+    state: &Arc<Mutex<LampState>>,
+    deadline: Instant,
+    expected: Option<u16>,
+    verbose: bool,
+) -> Result<TelinkReadback, String> {
+    let mut last_error = telink_timeout_error(state);
+    for attempt in 0..TELINK_STATUS_ATTEMPTS {
+        let Some(remaining) = operation_budget(deadline) else {
+            return Err(format!(
+                "{last_error}: the reply deadline passed before another status request could \
+                 be sent"
+            ));
+        };
+        if attempt > 0 {
+            if !retry_allowed(remaining) {
+                break;
+            }
+            if verbose {
+                eprintln!(
+                    "[ble] retrying the Telink status request, {remaining:?} of budget left"
+                );
+            }
+        }
+        let wait = status_wait(remaining);
+        // Freshness starts at the write that is about to go out, not at the
+        // command: an unsolicited status the lamp emitted while the brightness
+        // frame was in flight must not be mistaken for the answer. Taking the
+        // baseline before the request (not after) still keeps an answer that
+        // arrives while the request itself is being written.
+        let since = Instant::now();
+        let baseline = latest_telink(state).map(|readback| readback.seq);
+        let frame = mesh::telink::access_payload(&mesh::telink::status_request());
+        let outcome = lamp.write_access_within(creds, &frame, sequence, remaining);
+        if let Some(error) = status_request_failure(&outcome) {
+            // A status request is a read, so asking again is harmless; the
+            // failure only becomes the reported error when no attempt is left.
+            last_error = error;
+            continue;
+        }
+        // The wait is capped by what is left *after* the write, so the answer
+        // cannot be awaited past the reply the tray expects.
+        let left = operation_budget(deadline).unwrap_or_default();
+        let until = Instant::now() + status_wait(left.min(wait));
+        let outcome = match expected {
+            Some(level) => wait_for_telink_brightness(state, since, baseline, level, until),
+            None => wait_for_fresh_telink(state, since, baseline, until)
+                .ok_or_else(|| telink_timeout_error(state)),
+        };
+        match outcome {
+            Ok(readback) => return Ok(readback),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+/// One brightness frame and its readback, inside the command's `deadline`.
+///
+/// Every step asks for the budget again, so a GATT write that would start after
+/// the reply is due is not sent at all. The error keeps three outcomes apart:
+/// a frame the call refused, a frame whose fate is unknown, and a frame that
+/// went out but was not confirmed by a readback.
+fn apply_telink_brightness(
+    lamp: &mut Lamp,
+    creds: &Credentials,
+    sequence: &mut u32,
+    state: &Arc<Mutex<LampState>>,
+    level: u16,
+    deadline: Instant,
+    verbose: bool,
+) -> Result<u16, String> {
+    let frame = mesh::telink::access_payload(&mesh::telink::brightness(level));
+    if verbose {
+        eprintln!(
+            "[ble] telink brightness {}",
+            frame
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+    }
+    let Some(remaining) = operation_budget(deadline) else {
+        return Err(
+            "brightness write not applied: the reply deadline passed before it could be sent"
+                .to_string(),
+        );
+    };
+    let outcome = lamp.write_access_within(creds, &frame, sequence, remaining);
+    if let Some(error) = brightness_write_failure(&outcome) {
+        // Never retried: a second brightness frame is a change nobody asked for,
+        // and an unknown outcome is what a fresh get answers.
+        return Err(error);
+    }
+    if !lamp.is_connected() {
+        return Err(format!(
+            "brightness write outcome unknown: the connection was gone right after the write; \
+             {UNKNOWN_WRITE_ADVICE}"
+        ));
+    }
+    // Give the lamp a moment to take the write before asking for its state, as
+    // the other channels do, but never past the budget.
+    let pause = Duration::from_millis(60).min(operation_budget(deadline).unwrap_or_default());
+    thread::sleep(pause);
+    request_telink_status(lamp, creds, sequence, state, deadline, Some(level), verbose)
+        .map(|readback| readback.state.intensity)
+        .map_err(|error| format!("brightness write sent but not confirmed: {error}"))
+}
+
 fn ble_worker(
     creds: Arc<Credentials>,
     rx: Receiver<Command>,
     ready: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
     verbose: bool,
-    vendor_channel: bool,
+    modes: Modes,
 ) {
+    // The same destination guard main applies, at the one place that could open
+    // a GATT session: a non-unicast destination must cost no BLE operation at
+    // all, the vendor steps included. A refused mode combination cannot reach
+    // the worker any more, because `Flags::modes` drops it before it is built.
+    if let Some(error) = destination_error(creds.device.address) {
+        eprintln!("[ble] {error}");
+        if let Ok(mut guard) = last_error.lock() {
+            *guard = Some(error.clone());
+        }
+        while let Ok(command) = rx.try_recv() {
+            command.reject(&error);
+        }
+        return;
+    }
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(
             windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
@@ -849,7 +1420,7 @@ fn ble_worker(
     loop {
         ready.store(false, Ordering::Relaxed);
         eprintln!("[ble] connecting ...");
-        let mut lamp = match Lamp::connect(&creds, state.clone(), verbose) {
+        let mut lamp = match Lamp::connect(&creds, state.clone(), modes, verbose) {
             Ok(lamp) => lamp,
             Err(error) => {
                 eprintln!("[ble] {error}");
@@ -878,10 +1449,7 @@ fn ble_worker(
 
         // Binding has to come after the filter: the bind status is a network PDU
         // addressed to our source, so it is dropped until the whitelist names us.
-                let bind_vendor = std::env::var("AMARAN_BRIDGE_BIND_VENDOR")
-            .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
-        if bind_vendor {
+        if modes.vendor_bind {
             let payload = mesh::config_vendor_model_app_bind(
                 creds.device.address,
                 0,
@@ -902,11 +1470,9 @@ fn ble_worker(
         // One-off sweep over the vendor command space on the selector the
         // fixture answers on. Every reply is logged by handle_notification, so a
         // command that is real shows up as a status other than 82 04 / 82 08 /
-        // c4 11 02 00. Diagnostics only: never runs unless asked.
-        let probe_vendor = std::env::var("AMARAN_BRIDGE_PROBE_VENDOR")
-            .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
-            .unwrap_or(false);
-        if probe_vendor {
+        // c4 11 02 00. Diagnostics only: never runs unless asked, and the flag is
+        // read once at start-up, together with every other mode.
+        if modes.vendor_probe {
             eprintln!(
                 "[probe] sweeping vendor bodies on selector {:#04x}",
                 mesh::vendor::VENDOR_SELECTOR
@@ -972,12 +1538,31 @@ fn ble_worker(
                         }
                     }
 
+                    // Brightness-only mode: one brightness frame, one readback.
+                    // Nothing else is written, so a level of 0 dims the lamp
+                    // instead of putting it to sleep. Both the write and the
+                    // readback run inside the deadline this command was enqueued
+                    // with, so no frame goes out after the tray stopped waiting.
+                    if modes.telink_brightness {
+                        let result = apply_telink_brightness(
+                            &mut lamp,
+                            &creds,
+                            &mut sequence,
+                            &state,
+                            level,
+                            received.deadline,
+                            verbose,
+                        );
+                        let _ = reply.send(result);
+                        continue;
+                    }
+
                     let tid = sequence as u8;
                     let previous_on = state.lock().ok().and_then(|state| state.on);
                     let mut result: Result<u16, String> = Ok(level);
                     if level == 0 {
                         if let Err(error) = lamp
-                            .write_access(&creds, &level_payload(0, tid), &mut sequence)
+                            .write_access(&creds, &level_payload(0, tid, modes.lightness), &mut sequence)
                         {
                             result = Err(error);
                         }
@@ -1001,7 +1586,7 @@ fn ble_worker(
                         if result.is_ok() {
                             if let Err(error) = lamp.write_access(
                                 &creds,
-                                &level_payload(level, tid.wrapping_add(1)),
+                                &level_payload(level, tid.wrapping_add(1), modes.lightness),
                                 &mut sequence,
                             ) {
                                 result = Err(error);
@@ -1012,7 +1597,7 @@ fn ble_worker(
                     // Telink light payload, not by Generic Level (ADR 0007).
                     // Best effort: a rejection here must not fail the request,
                     // because the standard write above is already applied.
-                    if result.is_ok() && vendor_channel {
+                    if result.is_ok() && modes.vendor {
                         let selector = vendor_selector();
                         let bodies = vendor_bodies(level);
                         let frames: Vec<Vec<u8>> = bodies
@@ -1041,7 +1626,7 @@ fn ble_worker(
                     // Telink 0x26 channel: the fixture answers this opcode and
                     // ignores the SIG Generic writes above for its emitter
                     // (`mesh::telink`). Opt-in while it is being validated.
-                    if result.is_ok() && telink_channel() {
+                    if result.is_ok() && modes.telink {
                         let frames = [
                             telink_frame(&mesh::telink::on_off(level > 0)),
                             telink_frame(&mesh::telink::brightness(level)),
@@ -1076,11 +1661,28 @@ fn ble_worker(
                     let _ = reply.send(result);
                 }
                 CommandKind::GetLevel { reply } => {
+                    // Brightness-only mode: the level comes from a Telink status
+                    // of this lamp, never from the SIG Level Status (which the
+                    // fixture answers with "unknown" or a stale echo).
+                    if modes.telink_brightness {
+                        let result = request_telink_status(
+                            &mut lamp,
+                            &creds,
+                            &mut sequence,
+                            &state,
+                            received.deadline,
+                            None,
+                            verbose,
+                        )
+                        .map(|readback| readback.state.intensity);
+                        let _ = reply.send(result);
+                        continue;
+                    }
                     let since = Instant::now();
                     // Ask on the Telink channel first: it is the layer that
                     // owns the physical output, and a reply here is the only
                     // objective sign that the fixture implements `0x26`.
-                    if telink_channel() {
+                    if modes.telink {
                         let frame = telink_frame(&mesh::telink::status_request());
                         if let Err(error) = lamp.write_access(&creds, &frame, &mut sequence) {
                             eprintln!("[ble] telink status request: {error}");
@@ -1089,7 +1691,7 @@ fn ble_worker(
                     }
                     // Light Lightness Get (`0x4B`) when the lightness channel
                     // drives the writes; otherwise Generic Level Get.
-                    let get_payload = if lightness_channel() {
+                    let get_payload = if modes.lightness {
                         vec![0x4B]
                     } else {
                         OP_LEVEL_GET.to_vec()
@@ -1115,26 +1717,49 @@ fn ble_worker(
                 CommandKind::SetOnOff { on, reply } => {
                     let tid = sequence as u8;
                     let since = Instant::now();
-                    let mut result = Err("no OnOff Status from the lamp".to_string());
-                    if let Err(error) =
+                    let result = if let Err(error) =
                         lamp.write_access(&creds, &onoff_payload(on, tid), &mut sequence)
                     {
-                        result = Err(error);
+                        Err(error)
                     } else if !lamp.is_connected() {
-                        result = Err("connection lost while writing".to_string());
+                        Err("connection lost while writing".to_string())
                     } else {
                         match wait_for_onoff_matching(&state, since, on) {
-                            Some(reported) => result = Ok(!reported),
-                            None => {
-                                result = Err(format!(
-                                    "lamp did not reach the requested OnOff state (wanted on={on})"
-                                ))
-                            }
+                            Some(reported) => Ok(!reported),
+                            None => Err(format!(
+                                "lamp did not reach the requested OnOff state (wanted on={on})"
+                            )),
                         }
-                    }
+                    };
                     let _ = reply.send(result);
                 }
                 CommandKind::GetOnOff { reply } => {
+                    // Brightness-only mode: sleep is the confirmed awake bit of a
+                    // fresh Telink status. It is deliberately not derived from a
+                    // level of 0 - this fixture is awake *at* 0 %, and its SIG
+                    // OnOff status says "off" at the same time.
+                    //
+                    // Open question: `set_sleep` keeps its existing semantics
+                    // and still writes SIG Generic OnOff, so in this mode the
+                    // writer and this reader sit on two different planes. Moving
+                    // `set_sleep` to the Telink `0x26` on/off frame needs a
+                    // hardware check that the lamp's awake bit follows it (the
+                    // Telink `get_sleep` agreement); until then nothing is
+                    // changed.
+                    if modes.telink_brightness {
+                        let result = request_telink_status(
+                            &mut lamp,
+                            &creds,
+                            &mut sequence,
+                            &state,
+                            received.deadline,
+                            None,
+                            verbose,
+                        )
+                        .map(|readback| !readback.state.awake);
+                        let _ = reply.send(result);
+                        continue;
+                    }
                     let since = Instant::now();
                     let result = match lamp.write_access(&creds, &OP_ONOFF_GET, &mut sequence) {
                         Ok(()) => match wait_for_onoff(&state, since) {
@@ -1183,13 +1808,142 @@ fn vendor_bodies(level: u16) -> Vec<Vec<u8>> {
     }
 }
 
-/// Telink `0x26` channel: opt-in while its payload layout is being validated
-/// against the fixture.
-fn telink_channel() -> bool {
+/// Reads a boolean flag. One parser for every flag: `1`, `true`, `yes` and `on`
+/// in any case, with surrounding whitespace ignored, and everything else off.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| parse_flag_value(&value))
+}
+
+fn parse_flag_value(value: &str) -> bool {
     matches!(
-        std::env::var("AMARAN_BRIDGE_TELINK").as_deref(),
-        Ok("1") | Ok("true")
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
     )
+}
+
+/// Every boolean mode flag, resolved once at start-up.
+///
+/// Resolved on the main thread before any credential or BLE work and handed to
+/// the worker, so a live process cannot run two halves of the configuration from
+/// two reads of the same variable.
+#[derive(Clone, Copy, Debug, Default)]
+struct Flags {
+    /// Telink `0x26` channel on the legacy `SetLevel` path.
+    telink: bool,
+    /// Telink brightness-only mode (`AMARAN_BRIDGE_TELINK_BRIGHTNESS=1`).
+    ///
+    /// `set_intensity` becomes exactly one Telink `0x26` brightness frame — no
+    /// Generic OnOff, no Generic Level/Light Lightness, no vendor body, no sleep,
+    /// no CCT — and is reported as applied only after a fresh `0x26` status from
+    /// this lamp reports the requested level. `get_intensity` reads the same
+    /// status plane and `get_sleep` its awake bit, because the SIG OnOff status
+    /// of this fixture contradicts the Telink one. `set_sleep` keeps its existing
+    /// path.
+    ///
+    /// Why: the old `SetLevel` could only change brightness by also writing OnOff
+    /// and (with `AMARAN_BRIDGE_TELINK=1`) a sleep payload, so a `set_intensity(0)`
+    /// put the lamp to sleep instead of dimming it (2026-12-01 evidence, §7).
+    telink_brightness: bool,
+    /// Light Lightness writes on the legacy path.
+    lightness: bool,
+    /// Vendor model writes on the legacy path.
+    vendor: bool,
+    /// One-off vendor model bind after connecting.
+    vendor_bind: bool,
+    /// One-off 256-frame sweep of the vendor command space after connecting.
+    vendor_probe: bool,
+}
+
+impl Flags {
+    fn from_env() -> Self {
+        Self {
+            telink: env_flag("AMARAN_BRIDGE_TELINK"),
+            telink_brightness: env_flag("AMARAN_BRIDGE_TELINK_BRIGHTNESS"),
+            lightness: env_flag("AMARAN_BRIDGE_LIGHTNESS"),
+            vendor: env_flag("AMARAN_BRIDGE_VENDOR"),
+            vendor_bind: env_flag("AMARAN_BRIDGE_BIND_VENDOR"),
+            vendor_probe: env_flag("AMARAN_BRIDGE_PROBE_VENDOR"),
+        }
+    }
+
+    /// The production gate: the modes this run actually uses.
+    ///
+    /// Everything downstream - the connect path, the notification filter and the
+    /// command loop - is handed a `Modes`, never these requested flags, so what
+    /// start-up reports as ignored and what is written to the lamp cannot drift
+    /// apart. Brightness-only mode zeroes every other channel by construction
+    /// instead of each command having to remember to skip it, which is exactly
+    /// how a refused vendor bind still went out while the log said "ignored".
+    fn modes(&self) -> Modes {
+        if self.telink_brightness {
+            return Modes {
+                telink_brightness: true,
+                ..Modes::default()
+            };
+        }
+        Modes {
+            telink: self.telink,
+            telink_brightness: false,
+            lightness: self.lightness,
+            vendor: self.vendor,
+            vendor_bind: self.vendor_bind,
+            vendor_probe: self.vendor_probe,
+        }
+    }
+
+    /// The requested flags `modes` dropped, in report order.
+    ///
+    /// Derived by comparing the two sets, so the report follows the gate instead
+    /// of being a second list that can disagree with it.
+    fn ignored(&self, modes: &Modes) -> Vec<&'static str> {
+        [
+            ("AMARAN_BRIDGE_TELINK", self.telink, modes.telink),
+            ("AMARAN_BRIDGE_LIGHTNESS", self.lightness, modes.lightness),
+            ("AMARAN_BRIDGE_VENDOR", self.vendor, modes.vendor),
+            ("AMARAN_BRIDGE_BIND_VENDOR", self.vendor_bind, modes.vendor_bind),
+            (
+                "AMARAN_BRIDGE_PROBE_VENDOR",
+                self.vendor_probe,
+                modes.vendor_probe,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, requested, effective)| *requested && !*effective)
+        .map(|(name, _, _)| name)
+        .collect()
+    }
+
+    /// The combination this bridge refuses to run, if any.
+    ///
+    /// Brightness-only mode reports a brightness change as applied only after a
+    /// matching readback; the vendor sweep writes 256 frames to the same lamp
+    /// and would invalidate every confirmation around it. Refused, not silently
+    /// ignored: whoever asked for the sweep has to learn that it did not run.
+    fn conflict(&self) -> Option<String> {
+        if self.telink_brightness && self.vendor_probe {
+            return Some(
+                "AMARAN_BRIDGE_PROBE_VENDOR cannot run with AMARAN_BRIDGE_TELINK_BRIGHTNESS: \
+                 the sweep writes 256 frames to the lamp and would invalidate every verified \
+                 brightness readback"
+                    .to_string(),
+            );
+        }
+        None
+    }
+}
+
+/// The modes one run is allowed to use, resolved once from `Flags`.
+///
+/// The worker and the connect path only ever see this type, so a mode that the
+/// gate dropped cannot be reached by a later command: there is no field to read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Modes {
+    telink: bool,
+    telink_brightness: bool,
+    lightness: bool,
+    vendor: bool,
+    vendor_bind: bool,
+    vendor_probe: bool,
 }
 
 /// How the 10-byte Telink packet is framed. The reference implementations put it
@@ -1201,18 +1955,6 @@ fn telink_frame(packet: &[u8; 10]) -> Vec<u8> {
         Ok("vendor") => mesh::vendor::access_payload(vendor_selector(), packet),
         _ => mesh::telink::access_payload(packet),
     }
-}
-
-/// Light Lightness channel (`0x1300` in the fixture's composition data).
-///
-/// The bridge has only ever driven Generic Level (`0x82 0x07`), which the
-/// fixture acknowledges without gating its emitter. `AMARAN_BRIDGE_LIGHTNESS=1`
-/// switches the brightness writes to Light Lightness Set (`0x4C`).
-fn lightness_channel() -> bool {
-    matches!(
-        std::env::var("AMARAN_BRIDGE_LIGHTNESS").as_deref(),
-        Ok("1") | Ok("true")
-    )
 }
 
 fn vendor_selector() -> u16 {
@@ -1231,10 +1973,15 @@ fn vendor_selector() -> u16 {
     }
 }
 
-fn level_payload(level: u16, tid: u8) -> Vec<u8> {
-    // Light Lightness Set (`0x4C`) carries present + TID, same shape as Generic
-    // Level Set but addressed to the `0x1300` server.
-    if lightness_channel() {
+/// A brightness write for the legacy path.
+///
+/// `lightness` switches it to Light Lightness Set (`0x4C`, the `0x1300` server in
+/// the fixture's composition data): the bridge has only ever driven Generic Level
+/// (`0x82 0x07`), which the fixture acknowledges without gating its emitter.
+fn level_payload(level: u16, tid: u8, lightness: bool) -> Vec<u8> {
+    // Light Lightness Set carries present + TID, same shape as Generic Level Set
+    // but addressed to the `0x1300` server.
+    if lightness {
         let mut payload = vec![0x4C];
         payload.extend_from_slice(&(level as i16).to_le_bytes());
         payload.push(tid);
@@ -1841,6 +2588,39 @@ fn main() {
         port = value.parse().unwrap_or(port);
     }
 
+    // Every mode flag is read here, once, before any credential or BLE work,
+    // and resolved into the one configuration this process runs: brightness-only
+    // mode drops the legacy channels, the vendor bind and the sweep by
+    // construction, the legacy modes pass through as asked. Conflicts are
+    // refused rather than silently combined.
+    let flags = Flags::from_env();
+    if let Some(conflict) = flags.conflict() {
+        eprintln!("amaran-bridge: {conflict}");
+        std::process::exit(1);
+    }
+    let modes = flags.modes();
+    for name in flags.ignored(&modes) {
+        eprintln!(
+            "[cfg] {name} is ignored: AMARAN_BRIDGE_TELINK_BRIGHTNESS writes only the \
+             Telink 0x26 brightness frame"
+        );
+    }
+    if modes.telink_brightness {
+        // Values, not flags: report them whenever they are set at all.
+        for name in [
+            "AMARAN_BRIDGE_VENDOR_BODY",
+            "AMARAN_BRIDGE_VENDOR_SEL",
+            "AMARAN_BRIDGE_TELINK_ENCAP",
+        ] {
+            if env::var_os(name).is_some() {
+                eprintln!(
+                    "[cfg] {name} is ignored: AMARAN_BRIDGE_TELINK_BRIGHTNESS writes only the \
+                     Telink 0x26 brightness frame"
+                );
+            }
+        }
+    }
+
     let creds = match credentials() {
         Ok(creds) => Arc::new(creds),
         Err(error) => {
@@ -1848,6 +2628,26 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Before any GATT operation, the vendor sweep and the probe included: an
+    // access message to anything but one lamp's unicast address cannot be
+    // confirmed by that lamp's readback.
+    if let Some(error) = destination_error(creds.device.address) {
+        eprintln!("amaran-bridge: {error}");
+        std::process::exit(1);
+    }
+    if modes.telink_brightness {
+        // The source address is a measured prerequisite, never a default: the
+        // proxy whitelist forwards statuses to 0x0001 only.
+        if let Some(error) = brightness_source_error(env::var("AMARAN_BRIDGE_SRC").ok().as_deref()) {
+            eprintln!("amaran-bridge: {error}");
+            std::process::exit(1);
+        }
+        eprintln!(
+            "[cfg] Telink brightness-only mode: one 0x26 brightness frame per change, \
+             applied only after a fresh 0x26 readback of lamp {:04X} (source {:04X})",
+            creds.device.address, BRIGHTNESS_SOURCE
+        );
+    }
     if verbose {
         eprintln!(
             "[cfg] lamp {} mac {} addr {:04X}",
@@ -1855,12 +2655,9 @@ fn main() {
         );
     }
 
-    // Vendor channel is opt-in: it addresses a model the bridge has not yet
+    // The vendor channel is opt-in: it addresses a model the bridge has not yet
     // proven on hardware (ADR 0007), so it never runs unless asked.
-    let vendor_channel = env::var("AMARAN_BRIDGE_VENDOR")
-        .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
-    if verbose && vendor_channel {
+    if verbose && modes.vendor {
         eprintln!("[cfg] vendor light channel enabled");
     }
 
@@ -1871,7 +2668,7 @@ fn main() {
     let ready_for_ble = ready.clone();
     let error_for_ble = last_error.clone();
     thread::spawn(move || {
-        ble_worker(creds_for_ble, receiver, ready_for_ble, error_for_ble, verbose, vendor_channel)
+        ble_worker(creds_for_ble, receiver, ready_for_ble, error_for_ble, verbose, modes)
     });
 
     let bridge = Arc::new(Bridge {
@@ -1883,5 +2680,444 @@ fn main() {
     if let Err(error) = serve(port, bridge, verbose) {
         eprintln!("amaran-bridge: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- destination guard ----------
+    //
+    // This is the check `write_access_within`, the worker start and main all run
+    // before a GATT write, so its boundaries are what production refuses.
+
+    #[test]
+    fn only_a_unicast_address_may_be_the_destination() {
+        for address in [0x0001u16, 0x0002, 0x00FF, 0x7FFE, 0x7FFF] {
+            assert!(
+                destination_error(address).is_none(),
+                "{address:#06X} must be allowed"
+            );
+        }
+        for address in [
+            0x0000u16, 0x8000, 0xBFFF, 0xC000, 0xFEFF, 0xFF00, 0xFFFC, 0xFFFE, 0xFFFF,
+        ] {
+            let error = destination_error(address).expect("must be refused");
+            assert!(error.contains("unicast"), "{address:#06X}: {error}");
+        }
+    }
+
+    // ---------- boolean flags ----------
+
+    #[test]
+    fn boolean_flags_are_case_insensitive_and_trimmed() {
+        for value in [
+            "1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON", " on ", "\ttrue\n",
+        ] {
+            assert!(parse_flag_value(value), "{value:?} is on");
+        }
+        for value in [
+            "", " ", "0", "false", "FALSE", "off", "no", "2", "tru", "enabled",
+        ] {
+            assert!(!parse_flag_value(value), "{value:?} is off");
+        }
+    }
+
+    #[test]
+    fn the_vendor_sweep_is_refused_in_brightness_mode() {
+        // The sweep writes 256 frames to the same lamp and would invalidate every
+        // readback the brightness-only mode reports as confirmed, so the
+        // combination is refused and named instead of being run silently.
+        let refused = Flags {
+            telink_brightness: true,
+            vendor_probe: true,
+            ..Flags::default()
+        };
+        let conflict = refused.conflict().expect("must be refused");
+        assert!(conflict.contains("AMARAN_BRIDGE_PROBE_VENDOR"));
+        assert!(conflict.contains("AMARAN_BRIDGE_TELINK_BRIGHTNESS"));
+        // Every other combination runs; in brightness mode the other channels are
+        // ignored rather than merged.
+        assert!(Flags {
+            vendor_probe: true,
+            ..Flags::default()
+        }
+        .conflict()
+        .is_none());
+        assert!(Flags {
+            telink_brightness: true,
+            telink: true,
+            lightness: true,
+            vendor: true,
+            vendor_bind: true,
+            ..Flags::default()
+        }
+        .conflict()
+        .is_none());
+    }
+
+    #[test]
+    fn brightness_mode_demands_the_whitelisted_source_explicitly() {
+        // 0x0001 is the address the proxy whitelist forwards the lamp's statuses
+        // to; the bridge explains that instead of adopting it silently.
+        assert!(brightness_source_error(Some("1")).is_none());
+        assert!(brightness_source_error(Some("0x1")).is_none());
+        assert!(brightness_source_error(Some(" 01 ")).is_none());
+        for required in [
+            None,
+            Some("0"),
+            Some("255"),
+            Some("0xFF"),
+            Some("0xFFFF"),
+            Some("lamp"),
+            Some(""),
+        ] {
+            let error = brightness_source_error(required).expect("must be refused");
+            assert!(error.contains("AMARAN_BRIDGE_SRC=1"), "{required:?}: {error}");
+        }
+        // The refusal gives the reason, not only the value.
+        let reason = brightness_source_error(None).expect("must be refused");
+        assert!(reason.contains("whitelist"), "{reason}");
+    }
+
+    // ---------- reply deadline ----------
+
+    #[test]
+    fn a_command_has_no_budget_left_once_its_reply_is_due() {
+        let now = Instant::now();
+        assert_eq!(operation_budget_at(now, now), None);
+        assert_eq!(operation_budget_at(now, now + Duration::from_millis(1)), None);
+        // The reserve is not spendable: the reply would miss the tray's timeout.
+        assert_eq!(operation_budget_at(now, now + REPLY_RESERVE), None);
+        assert_eq!(
+            operation_budget_at(now, now + REPLY_RESERVE + Duration::from_millis(1)),
+            Some(Duration::from_millis(1))
+        );
+        // A fresh command gets the whole reply timeout minus the reserve.
+        assert_eq!(
+            operation_budget_at(now, now + Bridge::REPLY_TIMEOUT),
+            Some(Bridge::REPLY_TIMEOUT - REPLY_RESERVE)
+        );
+    }
+
+    #[test]
+    fn attempts_are_capped_by_the_budget_and_never_retried_on_nothing() {
+        assert_eq!(status_wait(Duration::from_secs(5)), TELINK_STATUS_WAIT);
+        assert_eq!(
+            status_wait(Duration::from_millis(120)),
+            Duration::from_millis(120)
+        );
+        assert_eq!(status_wait(Duration::ZERO), Duration::ZERO);
+        assert!(retry_allowed(MIN_STATUS_ATTEMPT));
+        assert!(!retry_allowed(
+            MIN_STATUS_ATTEMPT - Duration::from_millis(1)
+        ));
+        assert!(!retry_allowed(Duration::ZERO));
+        // Two attempts, two writes and the reply still fit the timeout the tray
+        // waits for; otherwise a readback could never be reported at all.
+        let worst_case = TELINK_STATUS_ATTEMPTS as u32 * TELINK_STATUS_WAIT
+            + Duration::from_millis(120)
+            + REPLY_RESERVE;
+        assert!(worst_case < Bridge::REPLY_TIMEOUT, "{worst_case:?}");
+    }
+
+    // ---------- snapshot freshness ----------
+
+    fn readback(seq: u32, at: Instant) -> TelinkReadback {
+        TelinkReadback {
+            state: mesh::telink::State {
+                awake: true,
+                mode: mesh::telink::Mode::Cct,
+                intensity: 0,
+                cct_kelvin: None,
+                gm: None,
+            },
+            seq,
+            at,
+        }
+    }
+
+    /// A `0x26` status frame with the given intensity, packed the way
+    /// `mesh::telink::decode_state` documents: awake, CCT, CCT and G/M neutral.
+    fn status_frame(intensity: u16) -> Vec<u8> {
+        let low64 = u64::from(intensity & 0x03) << 62;
+        let high16 = ((intensity >> 2) & 0xFF) | (0x02 << 8);
+        let mut packet = [0u8; 10];
+        packet[..8].copy_from_slice(&low64.to_le_bytes());
+        packet[8..].copy_from_slice(&high16.to_le_bytes());
+        packet[1] |= 0x01; // awake
+        packet[0] = packet.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        let mut access = vec![mesh::telink::ACCESS_OPCODE];
+        access.extend_from_slice(&packet);
+        access
+    }
+
+    #[test]
+    fn the_snapshot_keeps_the_newest_status_and_dedupes_repeats() {
+        let state: Arc<Mutex<LampState>> = Arc::new(Mutex::new(LampState::default()));
+        let modes = Modes {
+            telink: true,
+            ..Modes::default()
+        };
+        note_status(&state, &status_frame(100), 0x20, modes);
+        assert_eq!(
+            latest_telink(&state).map(|readback| readback.state.intensity),
+            Some(100)
+        );
+        // The proxy retransmits with the same access sequence: not an update.
+        note_status(&state, &status_frame(900), 0x20, modes);
+        assert_eq!(
+            latest_telink(&state).map(|readback| readback.state.intensity),
+            Some(100)
+        );
+        // An older frame delivered again after a reconnect is not an update.
+        note_status(&state, &status_frame(700), 0x1F, modes);
+        assert_eq!(
+            latest_telink(&state).map(|readback| readback.state.intensity),
+            Some(100)
+        );
+        note_status(&state, &status_frame(200), 0x21, modes);
+        assert_eq!(
+            latest_telink(&state).map(|readback| readback.state.intensity),
+            Some(200)
+        );
+        // Outside the Telink modes nothing is imported at all.
+        let idle: Arc<Mutex<LampState>> = Arc::new(Mutex::new(LampState::default()));
+        note_status(&idle, &status_frame(300), 0x20, Modes::default());
+        assert!(latest_telink(&idle).is_none());
+    }
+
+    #[test]
+    fn freshness_needs_a_newer_sequence_and_a_later_arrival() {
+        let now = Instant::now();
+        assert!(telink_is_fresh(&readback(0x0709, now), now, None));
+        assert!(telink_is_fresh(&readback(0x0709, now), now, Some(0x0708)));
+        assert!(
+            !telink_is_fresh(&readback(0x0708, now), now, Some(0x0708)),
+            "a repeat does not answer a request"
+        );
+        assert!(
+            !telink_is_fresh(&readback(0x0707, now), now, Some(0x0708)),
+            "an older frame does not answer a request"
+        );
+        assert!(
+            !telink_is_fresh(
+                &readback(0x0709, now),
+                now + Duration::from_millis(1),
+                Some(0x0708)
+            ),
+            "a frame that arrived before the request does not answer it"
+        );
+        // The sequence comparison itself wraps, so freshness does too.
+        assert!(telink_is_fresh(
+            &readback(0x0000, now),
+            now,
+            Some(0x00FF_FFFF)
+        ));
+    }
+
+    #[test]
+    fn a_rejected_status_is_named_in_the_readback_error() {
+        let state: Arc<Mutex<LampState>> = Arc::new(Mutex::new(LampState::default()));
+        let modes = Modes {
+            telink: true,
+            ..Modes::default()
+        };
+        // The mode octet 0x03 breaks the checksum and the mode at once.
+        let mut broken = status_frame(500);
+        *broken.last_mut().expect("byte") = 0x03;
+        note_status(&state, &broken, 0x30, modes);
+        let error = telink_timeout_error(&state);
+        assert!(error.contains("rejected"), "{error}");
+        assert!(
+            latest_telink(&state).is_none(),
+            "a malformed frame is not a state"
+        );
+        // A later good frame clears the diagnostic.
+        note_status(&state, &status_frame(500), 0x31, modes);
+        assert!(!telink_timeout_error(&state).contains("rejected"));
+    }
+
+    // ---------- production gate ----------
+    //
+    // `Flags::modes` is what `main` hands the worker, so these are the flags a
+    // running process can act on - the bind and the sweep included, which is
+    // exactly what a report-only "ignored" left behind.
+
+    #[test]
+    fn brightness_mode_gates_out_the_vendor_bind_and_the_sweep() {
+        let requested = Flags {
+            telink: true,
+            telink_brightness: true,
+            lightness: true,
+            vendor: true,
+            vendor_bind: true,
+            vendor_probe: false,
+        };
+        let modes = requested.modes();
+        assert_eq!(
+            modes,
+            Modes {
+                telink_brightness: true,
+                ..Modes::default()
+            },
+            "brightness-only must drop every other mode"
+        );
+        assert!(!modes.vendor_bind, "no vendor bind in brightness-only");
+        assert!(!modes.vendor_probe, "no vendor sweep in brightness-only");
+        assert!(!modes.telink && !modes.vendor && !modes.lightness);
+        assert!(requested.conflict().is_none(), "this set is accepted");
+        // The start-up report comes from the same comparison, so it cannot claim
+        // a mode is ignored while the worker still runs it.
+        assert_eq!(
+            requested.ignored(&modes),
+            vec![
+                "AMARAN_BRIDGE_TELINK",
+                "AMARAN_BRIDGE_LIGHTNESS",
+                "AMARAN_BRIDGE_VENDOR",
+                "AMARAN_BRIDGE_BIND_VENDOR",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sweep_cannot_reach_the_worker_in_brightness_mode() {
+        // The one combination that is refused instead of ignored, and even then
+        // the gate drops it: the sweep writes 256 frames and would invalidate
+        // every readback around it.
+        let requested = Flags {
+            telink_brightness: true,
+            vendor_probe: true,
+            vendor_bind: true,
+            ..Flags::default()
+        };
+        assert!(requested.conflict().is_some(), "refused at start-up");
+        let modes = requested.modes();
+        assert!(!modes.vendor_probe && !modes.vendor_bind);
+        assert_eq!(
+            requested.ignored(&modes),
+            vec!["AMARAN_BRIDGE_BIND_VENDOR", "AMARAN_BRIDGE_PROBE_VENDOR"]
+        );
+    }
+
+    #[test]
+    fn the_legacy_modes_are_passed_through_unchanged() {
+        // The old bind and the sweep keep working where they always ran, so the
+        // gate cannot be "off everywhere" by accident.
+        let requested = Flags {
+            telink: true,
+            telink_brightness: false,
+            lightness: true,
+            vendor: true,
+            vendor_bind: true,
+            vendor_probe: true,
+        };
+        let modes = requested.modes();
+        assert_eq!(
+            modes,
+            Modes {
+                telink: true,
+                telink_brightness: false,
+                lightness: true,
+                vendor: true,
+                vendor_bind: true,
+                vendor_probe: true,
+            }
+        );
+        assert!(requested.conflict().is_none());
+        assert!(requested.ignored(&modes).is_empty());
+        // Nothing requested, nothing run.
+        let idle = Flags::default();
+        assert_eq!(idle.modes(), Modes::default());
+        assert!(idle.ignored(&idle.modes()).is_empty());
+    }
+
+    // ---------- write outcome ----------
+
+    #[test]
+    fn a_started_write_is_never_reported_as_not_sent() {
+        assert_eq!(
+            write_outcome(WriteCompletion::Reported(GattCommunicationStatus::Success)),
+            WriteOutcome::Sent
+        );
+        for completion in [
+            WriteCompletion::Reported(GattCommunicationStatus::Unreachable),
+            WriteCompletion::TimedOut,
+            WriteCompletion::Canceled,
+            WriteCompletion::Failed("operation failed".to_string()),
+        ] {
+            match write_outcome(completion) {
+                WriteOutcome::InDoubt(reason) => assert!(!reason.is_empty()),
+                other => panic!("a started write must stay unknown, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_legacy_write_contract_keeps_its_messages() {
+        assert_eq!(WriteOutcome::Sent.into_result(), Ok(()));
+        // Both failures still surface, with the text the 5 s paths produced.
+        for reason in [
+            "write: E_FAIL",
+            "write async: operation timed out",
+            "write async: operation canceled",
+            "write async: operation failed",
+            "write rejected: Unreachable",
+        ] {
+            for outcome in [
+                WriteOutcome::NotSent(reason.to_string()),
+                WriteOutcome::InDoubt(reason.to_string()),
+            ] {
+                assert_eq!(outcome.into_result(), Err(reason.to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_brightness_write_sends_the_operator_to_a_fresh_read() {
+        // Refused before the stack took the frame: a clean failure, nothing to
+        // read afterwards.
+        let refused =
+            brightness_write_failure(&WriteOutcome::NotSent("write: E_FAIL".to_string()))
+                .expect("a refused call is a failure");
+        assert!(refused.contains("not applied"), "{refused}");
+        assert!(!refused.contains("may have reached"), "{refused}");
+        assert!(!refused.contains("get_intensity"), "{refused}");
+
+        // The stack took the frame and its fate is unknown: never "not applied",
+        // never a repeat, always a read.
+        for reason in [
+            "write async: operation timed out",
+            "write async: operation canceled",
+            "write rejected: Unreachable",
+        ] {
+            let unknown = brightness_write_failure(&WriteOutcome::InDoubt(reason.to_string()))
+                .expect("an unconfirmed write is a failure");
+            assert!(unknown.contains("unknown"), "{unknown}");
+            assert!(unknown.contains("may have reached the lamp"), "{unknown}");
+            assert!(unknown.contains("get_intensity"), "{unknown}");
+            assert!(unknown.contains("instead of repeating the set"), "{unknown}");
+            assert!(!unknown.contains("not applied"), "{unknown}");
+            assert!(unknown.contains(reason), "{unknown}");
+        }
+
+        assert_eq!(brightness_write_failure(&WriteOutcome::Sent), None);
+    }
+
+    #[test]
+    fn a_status_request_is_never_called_unsent_when_its_fate_is_unknown() {
+        let refused = status_request_failure(&WriteOutcome::NotSent("write: E_FAIL".to_string()))
+            .expect("a refused call is a failure");
+        assert!(refused.contains("not sent"), "{refused}");
+
+        let unknown = status_request_failure(&WriteOutcome::InDoubt(
+            "write async: operation timed out".to_string(),
+        ))
+        .expect("an unconfirmed request is a failure");
+        assert!(unknown.contains("unknown"), "{unknown}");
+        assert!(!unknown.contains("not sent"), "{unknown}");
+
+        assert_eq!(status_request_failure(&WriteOutcome::Sent), None);
     }
 }

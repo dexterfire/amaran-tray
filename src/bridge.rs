@@ -234,6 +234,32 @@ mod tests {
     }
 
     #[test]
+    fn set_intensity_zero_is_a_brightness_change_not_a_power_command() {
+        // The Telink brightness frame carries 0 as a level; the WebSocket layer
+        // must keep it a level, so the reply is `applied = 0` and not a sleep
+        // flag. The brightness-only bridge mode relies on this contract.
+        let reply = ask(r#"{"version":1,"client_id":"tray","type":"set_intensity","args":{"intensity":0}}"#);
+        let tray = parse(&reply);
+        assert_eq!(tray.code, 0);
+        assert_eq!(tray.payload().as_u64(), Some(0));
+    }
+
+    #[test]
+    fn get_intensity_zero_is_a_valid_readback() {
+        let reply = handle(
+            &FakeLamp {
+                level: 0,
+                fail: false,
+                sleep: false,
+            },
+            r#"{"version":1,"client_id":"tray","type":"get_intensity"}"#,
+        );
+        let tray = parse(&reply);
+        assert_eq!(tray.code, 0);
+        assert_eq!(tray.payload().as_u64(), Some(0));
+    }
+
+    #[test]
     fn set_intensity_without_a_number_is_a_request_error() {
         let reply = ask(r#"{"version":1,"client_id":"tray","type":"set_intensity","args":{}}"#);
         let tray = parse(&reply);

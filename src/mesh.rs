@@ -389,10 +389,24 @@ pub mod telink {
     /// Access opcode carrying every physical control.
     pub const ACCESS_OPCODE: u8 = 0x26;
 
+    /// Second access opcode the reference decoders accept for a status answer
+    /// (`theontho/amaran-cli`, `wesbos/amaran-BLE-control`). The fixture has
+    /// never answered on it (2026-12-01 readback evidence), so it is only ever
+    /// recognised as an inbound marker, never sent.
+    pub const ACCESS_OPCODE_ALT: u8 = 0x27;
+
     /// `cmd_type` octets; the top bit is set on outbound commands.
     pub const CMD_ONOFF: u8 = 0x8C;
     pub const CMD_BRIGHTNESS: u8 = 0x8F;
     pub const CMD_STATUS_REQUEST: u8 = 0x0E;
+
+    /// Intensity scale on the wire. Tenths of a percent by protocol, quantized
+    /// to whole percent by these models.
+    pub const INTENSITY_MAX: u16 = 1000;
+
+    /// One whole-percent bucket. A requested value that is not already on that
+    /// grid may come back one bucket off.
+    pub const QUANTIZATION_STEP: u16 = 10;
 
     /// Packs `low64` and `high16` little-endian and prepends the checksum.
     fn packet(low64: u64, high16: u16) -> [u8; 10] {
@@ -432,6 +446,163 @@ pub mod telink {
         out.push(ACCESS_OPCODE);
         out.extend_from_slice(packet);
         out
+    }
+
+    /// The 10-byte packet of a Telink status, or `None` for every other access
+    /// payload.
+    ///
+    /// Only the access opcode and the exact length separate a Telink status from
+    /// the SIG statuses (`82 08 …`) the same lamp also sends. A truncated frame
+    /// is not a smaller status: it is not one at all.
+    pub fn status_packet(access: &[u8]) -> Option<&[u8]> {
+        match access.first() {
+            Some(&ACCESS_OPCODE) | Some(&ACCESS_OPCODE_ALT) if access.len() == 11 => {
+                Some(&access[1..])
+            }
+            _ => None,
+        }
+    }
+
+    /// Which operator mode a status reports: colour temperature or HSI.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Mode {
+        Cct,
+        Hsi,
+    }
+
+    /// Operator state carried by a Telink status.
+    ///
+    /// The **awake** flag is bit 8, i.e. bit 0 of `p[1]`. In a *command* the
+    /// power flag lives in bit 0 of the `cmd_type` octet (`p[8]`, `0x8C` frame)
+    /// instead. Same meaning, different position: the two directions must not
+    /// share an accessor.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct State {
+        pub awake: bool,
+        pub mode: Mode,
+        /// 0..=1000; independent of `awake` (0 is "awake with LEDs dark").
+        pub intensity: u16,
+        /// CCT mode only, in kelvin (the wire carries tens of kelvin).
+        pub cct_kelvin: Option<u16>,
+        /// CCT mode only, G/M index 10 = neutral, reported as -10..=10.
+        pub gm: Option<i16>,
+    }
+
+    /// Why a status packet was rejected. There is no "best effort" decoding:
+    /// a frame that does not check out must not become a number.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DecodeError {
+        Length(usize),
+        Checksum { found: u8, expected: u8 },
+        UnknownMode(u8),
+        /// Bit 42 (the next-generation CCT-range flag) is set. The two
+        /// reference decoders disagree on what follows it: `amaran-cli` refuses
+        /// the frame, `amaran-BLE-control` reads the CCT field as
+        /// `kelvin / 10 + 1000`. Amaran Verge #1 declares no CCT extension, so
+        /// the frame is rejected rather than guessed with either rule.
+        ExtendedCct,
+        IntensityOutOfRange(u16),
+    }
+
+    impl std::fmt::Display for DecodeError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                DecodeError::Length(len) => {
+                    write!(f, "Telink status is {len} octets, expected 10")
+                }
+                DecodeError::Checksum { found, expected } => write!(
+                    f,
+                    "Telink status checksum {found:#04x}, expected {expected:#04x}"
+                ),
+                DecodeError::UnknownMode(mode) => {
+                    write!(f, "Telink status mode {mode:#04x} is neither CCT nor HSI")
+                }
+                DecodeError::ExtendedCct => write!(
+                    f,
+                    "Telink status sets bit 42 (extended CCT range), which this profile does not \
+                     declare"
+                ),
+                DecodeError::IntensityOutOfRange(value) => {
+                    write!(f, "Telink status intensity {value} is outside 0..=1000")
+                }
+            }
+        }
+    }
+
+    /// Decodes the 10-byte packed status (checksum first).
+    ///
+    /// Layout cross-checked against three independent decoders
+    /// (`amaran-cli/src/ble/telink.ts`, `amaran-BLE-control/src/telink.ts` and
+    /// its ESP32 `telink.c`); see the 2026-12-01 readback evidence. Everything
+    /// is little-endian: `low64 = p[0..8]`, `high16 = p[8] | p[9] << 8`.
+    pub fn decode_state(packet: &[u8]) -> Result<State, DecodeError> {
+        if packet.len() != 10 {
+            return Err(DecodeError::Length(packet.len()));
+        }
+        let expected = packet[1..]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        if packet[0] != expected {
+            return Err(DecodeError::Checksum {
+                found: packet[0],
+                expected,
+            });
+        }
+
+        let low64 = u64::from_le_bytes(packet[..8].try_into().expect("8 octets"));
+        let high16 = u16::from(packet[8]) | (u16::from(packet[9]) << 8);
+        let mode = match packet[9] & 0x7F {
+            0x02 => Mode::Cct,
+            0x01 => Mode::Hsi,
+            other => return Err(DecodeError::UnknownMode(other)),
+        };
+        let awake = packet[1] & 0x01 == 1;
+
+        let (intensity, cct_kelvin, gm) = match mode {
+            Mode::Cct => {
+                if (low64 >> 42) & 0x01 == 1 {
+                    return Err(DecodeError::ExtendedCct);
+                }
+                // The low two bits ride at the top of low64; the rest in high16.
+                let value = ((u32::from(high16) << 2) | ((low64 >> 62) & 0x03) as u32) & 0x3FF;
+                let cct = ((low64 >> 52) & 0x3FF) as u16 * 10;
+                let gm = ((low64 >> 45) & 0x7F) as i16 - 10;
+                (value, Some(cct), Some(gm))
+            }
+            Mode::Hsi => {
+                let value = (u32::from(packet[8]) << 2) | (u32::from(packet[7] >> 6) & 0x03);
+                (value, None, None)
+            }
+        };
+        // Masked to ten bits above, so `u16` cannot truncate anything.
+        let intensity = intensity as u16;
+        if intensity > INTENSITY_MAX {
+            return Err(DecodeError::IntensityOutOfRange(intensity));
+        }
+
+        Ok(State {
+            awake,
+            mode,
+            intensity,
+            cct_kelvin,
+            gm,
+        })
+    }
+
+    /// Whether a reported intensity is the level we asked for.
+    ///
+    /// These models quantize to whole percent, so a request between two buckets
+    /// may come back one bucket off; anything further is a mismatch. Zero is
+    /// exact — it is the one value that also means "awake with LEDs dark", and
+    /// confirming it from a neighbour would turn a dark lamp into a lit one.
+    pub fn readback_matches(reported: u16, requested: u16) -> bool {
+        if requested == 0 {
+            return reported == 0;
+        }
+        if reported > INTENSITY_MAX || requested > INTENSITY_MAX {
+            return false;
+        }
+        reported.abs_diff(requested) < QUANTIZATION_STEP
     }
 }
 
@@ -510,6 +681,29 @@ pub fn parse_network(net_key: &Key, pdu: &[u8], iv_index: u32) -> Result<Network
         dst: u16::from_be_bytes([body[0], body[1]]),
         transport: body[2..].to_vec(),
     })
+}
+
+/// Whether `address` is a single node's unicast address (`0x0001..=0x7FFF`).
+///
+/// Every other 16-bit value addresses something else: `0x0000` is unassigned,
+/// `0x8000..=0xBFFF` is a virtual label, `0xC000..=0xFEFF` a group and
+/// `0xFF00..=0xFFFF` the fixed group labels (all-nodes, all-relays,
+/// all-proxies, all-friends). A frame sent to one of those cannot be confirmed
+/// by the readback of one lamp, so a caller that promises a confirmed write has
+/// to refuse it instead of sending.
+pub fn is_unicast_address(address: u16) -> bool {
+    (0x0001..=0x7FFF).contains(&address)
+}
+
+/// Wrap-aware ordering of the 24-bit access sequence numbers a node stamps on
+/// every frame.
+///
+/// A retransmitted packet keeps its original number, so `candidate == baseline`
+/// is not newer: confirmation logic must skip it instead of treating a repeat as
+/// a fresh answer.
+pub fn seq_is_newer(candidate: u32, baseline: u32) -> bool {
+    let distance = candidate.wrapping_sub(baseline) & 0x00FF_FFFF;
+    distance != 0 && distance < 0x0080_0000
 }
 
 #[derive(Debug, Clone)]
@@ -901,6 +1095,176 @@ mod tests {
         assert_eq!(payload[0], 0x26);
         assert_eq!(payload[9], 0x00);
         assert_eq!(payload[10], 0x0E);
+    }
+
+    // ---------- Telink 0x26 readback ----------
+    //
+    // Byte vectors from `E:/amaran-qa-evidence/2026-12-01-telink-readback`:
+    // the three hardware-captured vectors of `theontho/amaran-cli` and the live
+    // answer of this fixture, identical in five runs over three connections.
+
+    #[test]
+    fn telink_decodes_the_live_fixture_status() {
+        let access = hex("260c0100000040a1280002");
+        let packet = telink::status_packet(&access).expect("status packet");
+        let state = telink::decode_state(packet).expect("decode");
+        assert!(state.awake, "live reply: awake");
+        assert_eq!(state.mode, telink::Mode::Cct);
+        assert_eq!(state.intensity, 0, "live reply: 0 of 1000");
+        assert_eq!(state.cct_kelvin, Some(6500));
+        assert_eq!(state.gm, Some(0));
+    }
+
+    #[test]
+    fn telink_decodes_the_reference_hardware_vectors() {
+        // awake, 1 %, 3200 K, G/M neutral
+        let awake = telink::decode_state(&hex("da010000004001940202")).expect("awake");
+        assert!(awake.awake);
+        assert_eq!(awake.intensity, 10);
+        assert_eq!(awake.cct_kelvin, Some(3200));
+        assert_eq!(awake.gm, Some(0));
+
+        // The `da`/`d9` pair differs in exactly one octet: the awake flag. The
+        // intensity is unchanged, so the two fields must never be derived from
+        // each other.
+        let sleeping = telink::decode_state(&hex("d9000000004001940202")).expect("sleeping");
+        assert!(!sleeping.awake);
+        assert_eq!(sleeping.intensity, 10);
+
+        // sleeping, 6500 K
+        let dark = telink::decode_state(&hex("8d0000000040a1a80202")).expect("dark");
+        assert!(!dark.awake);
+        assert_eq!(dark.cct_kelvin, Some(6500));
+    }
+
+    #[test]
+    fn telink_zero_intensity_is_not_sleep() {
+        // The live reply says awake=1 while intensity is 0: an awake lamp with
+        // its LEDs dark. Zero percent must never be read as a sleep flag, and
+        // the awake bit must never be read as brightness.
+        let state = telink::decode_state(&hex("0c0100000040a1280002")).expect("decode");
+        assert!(state.awake);
+        assert_eq!(state.intensity, 0);
+    }
+
+    #[test]
+    fn telink_status_rejects_a_malformed_checksum() {
+        // Same bytes as the live reply with one payload octet flipped: a bad
+        // checksum has to be an error, never a fabricated 0.
+        let broken = hex("260c0100000040a1280003");
+        let packet = telink::status_packet(&broken).expect("framed");
+        assert_eq!(
+            telink::decode_state(packet),
+            Err(telink::DecodeError::Checksum {
+                found: 0x0C,
+                expected: 0x0D,
+            })
+        );
+    }
+
+    #[test]
+    fn telink_status_rejects_wrong_lengths_and_modes() {
+        assert_eq!(
+            telink::decode_state(&hex("0c0100000040a12800")),
+            Err(telink::DecodeError::Length(9))
+        );
+        assert_eq!(
+            telink::decode_state(&hex("0c0100000040a128000200")),
+            Err(telink::DecodeError::Length(11))
+        );
+        // Mode octet 0x03 is neither CCT (2) nor HSI (1) in any decoder.
+        assert_eq!(
+            telink::decode_state(&hex("0d0100000040a1280003")),
+            Err(telink::DecodeError::UnknownMode(0x03))
+        );
+    }
+
+    #[test]
+    fn telink_status_packet_needs_the_telink_opcode_and_eleven_octets() {
+        let live = hex("260c0100000040a1280002");
+        assert_eq!(
+            telink::status_packet(&live),
+            Some(&live[1..]),
+            "0x26 + 10 octets"
+        );
+        // Every reference decoder accepts 0x27 as well; the fixture has never
+        // answered on it, so it is accepted as a reply marker only.
+        let mut alternate = live.clone();
+        alternate[0] = telink::ACCESS_OPCODE_ALT;
+        assert_eq!(telink::status_packet(&alternate), Some(&alternate[1..]));
+        // A SIG status (0x82 0x08 …) is not a Telink readback.
+        assert_eq!(telink::status_packet(&hex("82080080")), None);
+        // Neither is a Telink packet without the opcode.
+        assert_eq!(telink::status_packet(&live[1..]), None);
+        // Nor a truncated one.
+        assert_eq!(telink::status_packet(&live[..10]), None);
+    }
+
+    #[test]
+    fn telink_readback_matches_only_the_requested_level() {
+        // These models quantize to whole percent, so a request off the grid may
+        // come back one bucket off; anything further is a mismatch.
+        assert!(telink::readback_matches(425, 425));
+        assert!(telink::readback_matches(420, 425));
+        assert!(telink::readback_matches(430, 425));
+        assert!(!telink::readback_matches(415, 425));
+        assert!(!telink::readback_matches(900, 425));
+        // Zero is exact: it is the one value that also means "awake, LEDs dark".
+        assert!(telink::readback_matches(0, 0));
+        assert!(!telink::readback_matches(10, 0));
+        assert!(!telink::readback_matches(990, 1000));
+    }
+
+    #[test]
+    fn access_sequence_freshness_handles_repeats_and_wrap() {
+        // A repeated packet carries the same counter and must never confirm a
+        // write; the counter is 24 bit on the wire and wraps.
+        assert!(!seq_is_newer(0x0708, 0x0708), "a repeat is not newer");
+        assert!(seq_is_newer(0x0709, 0x0708));
+        assert!(!seq_is_newer(0x0708, 0x0709));
+        assert!(seq_is_newer(0x0000, 0x00FF_FFFF), "wrap forward");
+        assert!(!seq_is_newer(0x00FF_FFFF, 0x0000), "wrap backward");
+        assert!(seq_is_newer(0x0001, 0x00FF_FFFE));
+    }
+
+    #[test]
+    fn telink_status_rejects_the_extended_cct_range() {
+        // Bit 42 is the next-generation CCT-range flag, and the two reference
+        // decoders disagree on it: `amaran-cli` throws, `amaran-BLE-control`
+        // reads the CCT field as kelvin/10 + 1000. Verge declares no CCT
+        // extension, so the frame is refused instead of guessed.
+        let mut packet = hex("da010000004001940202");
+        packet[5] |= 0x04; // bit 42 = data[5] bit 2 (data[0] is the checksum)
+        packet[0] = packet[1..]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        assert_eq!(
+            telink::decode_state(&packet),
+            Err(telink::DecodeError::ExtendedCct)
+        );
+        // The same frame without the flag still decodes.
+        let mut plain = packet.clone();
+        plain[5] &= !0x04;
+        plain[0] = plain[1..]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        assert_eq!(telink::decode_state(&plain).map(|state| state.cct_kelvin), Ok(Some(3200)));
+    }
+
+    #[test]
+    fn unicast_addresses_are_the_only_single_node_targets() {
+        assert!(is_unicast_address(0x0001));
+        assert!(is_unicast_address(0x0002));
+        assert!(is_unicast_address(0x7FFF));
+        assert!(!is_unicast_address(0x0000), "unassigned");
+        assert!(!is_unicast_address(0x8000), "virtual");
+        assert!(!is_unicast_address(0xBFFF), "virtual");
+        assert!(!is_unicast_address(0xC000), "group");
+        assert!(!is_unicast_address(0xFEFF), "group");
+        assert!(!is_unicast_address(0xFF00), "fixed label");
+        assert!(!is_unicast_address(0xFFFC), "all-nodes");
+        assert!(!is_unicast_address(0xFFFE), "all-proxies");
+        assert!(!is_unicast_address(0xFFFF), "all-friends");
     }
 
     #[test]
