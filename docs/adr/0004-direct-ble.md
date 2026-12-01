@@ -25,7 +25,7 @@ Direct BLE был объявлен вне области v1 явно: «это �
 | 5 | Beacon подлинный | Secure Network Beacon через proxy, beacon key из `net_key` | CMAC совпал, IV index `0` |
 | 6 | Composition читается | `Config Composition Data Get` (`0x8008`) на `device_key`, AID `0`; сегментированные transport-PDU собраны (4 сегмента), расшифрованы nonce типа `0x02` с `seqZero` | Успех, модель-лист получен |
 | 7 | Модели элемента 0 | Из расшифрованного Composition Data | SIG: `Generic OnOff Server (0x0000)`, `Generic Level Server (0x0002)`, `Generic Level Client (0x0003)`, `Generic Battery Server (0x1000)`, `Generic Location Server (0x1002)`, плюс `0x1004`/`0x1006`/`0x1007`; vendor-модель company `0x0211` / model `0x0000` |
-| 8 | Light Lightness отсутствует | `Light Lightness Get (0x824B)` / `Set (0x824D)` стандартными пакетами | Ответа нет, запросы молча игнорируются: сервера Light Lightness у лампы нет |
+| 8 | Light Lightness отсутствует | `Light Lightness Get (0x824B)` / `Set (0x824D)` стандартными пакетами | Ответа нет, запросы молча игнорируются: сервера Light Lightness у лампы нет. **Историческая запись (2026-12-01):** позже `Light Lightness Set` вернул статусы, а в composition data есть `0x1300` — считать «сервера нет» доказанным нельзя (см. ADR 0014 в [0006](0006-autonomous-backend.md)) |
 | 9 | AKF обязателен | Access-сообщения с app key и с AKF=0 | С AKF=0 лампа трактует пакет как device-key AID `0` и отбрасывает; нужен бит 6 transport-заголовка (реальный баг прототипа) |
 | 10 | Управление яркостью | `Generic Level Set Unacknowledged` (`0x8207`, level int16 LE + TID), level `1000` | `Level Status` (`0x8208`) = `1000` (=100 %), лампа включилась на полную |
 | 11 | Выключение | `Generic Level Set` level `0` + `Generic OnOff Set` (`0x8202`, `0`) | `OnOff Status` present=0, лампа погасла |
@@ -45,7 +45,7 @@ Prototype: одноразовый Python (bleak + cryptography, AES-CCM) вне 
 
 ## Решение
 
-Прямое управление лампой по BLE mesh признано технически осуществимым без Amaran Desktop: креды берутся из базы Desktop, транспорт — Mesh Proxy `0x1828`, яркость — Generic Level (`0x8207`), питание — Generic OnOff (`0x8202`). Light Lightness использовать нельзя, её у лампы нет.
+Прямое управление лампой по BLE mesh признано технически осуществимым без Amaran Desktop: креды берутся из базы Desktop, транспорт — Mesh Proxy `0x1828`, яркость — Generic Level (`0x8207`), питание — Generic OnOff (`0x8202`). Light Lightness тогда решили не использовать (историческая запись; 2026-12-01: `Light Lightness Set` вернул статусы — см. п. 8 и ADR 0014 в [0006](0006-autonomous-backend.md)).
 
 Жёсткие ограничения, без которых решение не работает:
 

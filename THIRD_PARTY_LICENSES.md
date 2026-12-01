@@ -61,5 +61,9 @@ Notes:
 - `memchr` is Unlicense/MIT; MIT is used.
 - Full license texts ship inside each crate package and are available from
   <https://crates.io/>. Apache-2.0 text: <https://www.apache.org/licenses/LICENSE-2.0.txt>.
-- Protocol behavior was researched from the MIT-licensed
-  <https://github.com/theontho/amaran-cli>; no source code was copied.
+- Protocol behavior was researched from two MIT-licensed projects:
+  <https://github.com/theontho/amaran-cli> (MIT, © Mahyar McDonald, S. Zachariah
+  Sprackett) and <https://github.com/wesbos/amaran-BLE-control> (MIT, © 2026
+  wesbos). The Telink `0x26` packet layout was cross-checked against their
+  decoders. Only observed wire facts were used; no source code was copied and no
+  code from either project is linked into these binaries.
